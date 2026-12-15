@@ -1,0 +1,62 @@
+{
+  "schema_version": "slide-workorder/v1",
+  "case_id": "illustrative-example-001",
+  "mode": "generate",
+  "language": "en",
+  "title": "Synthetic Example Study (NOT real research)",
+  "audience": "Illustrative seminar",
+  "slide_count": 3,
+  "slide_count_exact": true,
+  "slides": [
+    {
+      "id": "S1",
+      "role": "title",
+      "title": "Synthetic Example Study (NOT real research)",
+      "subtitle": "Illustrative seminar | minimal_source.md",
+      "claim": "",
+      "bullets": [],
+      "evidence": [],
+      "figure": null,
+      "notes": "Illustrative title slide. No real research is presented.",
+      "layout_hint": "title",
+      "evidence_optional": true
+    },
+    {
+      "id": "S2",
+      "role": "result",
+      "title": "Key finding (illustrative)",
+      "claim": "The synthetic intervention changed the score from 10.0% to 18.5% in this illustrative example.",
+      "bullets": [],
+      "evidence": [
+        {
+          "source_id": "minimal_source",
+          "locator": "¶3 §Results",
+          "quote": "The synthetic intervention changed the score from 10.0% to 18.5% in this illustrative example.",
+          "role": "claim"
+        }
+      ],
+      "figure": null,
+      "notes": "State the illustrative numbers exactly as written and point to the source locator.",
+      "layout_hint": "content"
+    },
+    {
+      "id": "S3",
+      "role": "conclusion",
+      "title": "Take-home message (illustrative)",
+      "claim": "The synthetic example shows how a verbatim claim can be linked to a source locator.",
+      "bullets": [],
+      "evidence": [
+        {
+          "source_id": "minimal_source",
+          "locator": "¶4 §Conclusion",
+          "quote": "The synthetic example shows how a verbatim claim can be linked to a source locator.",
+          "role": "claim"
+        }
+      ],
+      "figure": null,
+      "notes": "Close by reinforcing the traceability rule; this is not a real scientific claim.",
+      "layout_hint": "content"
+    }
+  ],
+  "ops": []
+}
