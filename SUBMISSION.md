@@ -99,7 +99,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 - **官方测评尚未运行**：按要求“完成之后先不要提交，先通知我”，当前未调用 `playground submit`，因此没有官方得分。上述数字仅为本地合成验证。
 - **官方数据集未取得**：任务元数据中有数据集引用，但本地 Wenyon 认证返回 401，未成功下载/检查该数据集；本提交不声称已经查看官方测试案例。
 - **本地无 Office 渲染器**：本机未安装 `soffice`/`libreoffice`/`office-renderer`，本地结果均为 `render_status=proxy_only`，因此保持 `partial`；一旦评测环境提供渲染器，代码会走真实 PDF/PNG 路径并重新判定状态。
-- **没有公开 GitHub 链接**：未提供可验证的公开仓库地址，因此未创建 `GITHUB_URL.txt`，不主张可选的 +5 分。
+- **公开 GitHub 链接已提供**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接；匿名访问已核验。
 - **未提交二进制**：提交包只含文本；运行产物 PPTX/PDF/PNG 只出现在 `/app/output`。
 
 ### 复现入口
