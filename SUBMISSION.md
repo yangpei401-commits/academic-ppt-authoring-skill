@@ -142,7 +142,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 - **本地无真实 PyMuPDF**：PDF 页面裁图分支用 fake-PyMuPDF 夹具验证（caption 绑定、PNG 写出、locator），同时实现了不依赖 PyMuPDF 的 Poppler 回退并在本机用带 caption 的合成 PDF 实测通过（`pdftoppm_page_crop`）；真实矢量 PDF 的裁图效果仍建议在装有 PyMuPDF 的环境复核；嵌入位图与 `pdftotext` 路径已本地验证。
 - **XLSX 公式/图表未覆盖**：无 openpyxl 时只读取缓存值/共享字符串/内联字符串与合并单元格；公式无缓存值、legacy `.xls`、图表和复杂样式需人工核验。
 - **advisory 报告不冒充分数**：`review_report.json` 只是启发式自检；本地没有与基础 Agent 的正式 A/B 对比，使用增益以平台实际测评为准。
-- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.2.0 提交包（35 个文件）；当前本地为 0.3.0（37 个文件），待凭据可用后更新远端，仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接。
+- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.3.0 提交包（37 个文件），仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接。
 - **未提交二进制**：提交包只含文本；运行产物 PPTX/PDF/PNG 只出现在 `/app/output`。
 
 ### 复现入口
