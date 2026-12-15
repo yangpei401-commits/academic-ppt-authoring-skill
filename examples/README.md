@@ -1,0 +1,22 @@
+# Minimal illustrative example
+
+All files here are synthetic and clearly labelled **NOT real research**. They exist only to show the input/workorder shape; they are not an official benchmark case, not a prepared answer, and contain no real data.
+
+Try it by copying the text inputs into a temporary input directory and running the pipeline:
+
+```bash
+mkdir -p /tmp/ppt-example/input /tmp/ppt-example/out /tmp/ppt-example/work
+cp minimal_case.json /tmp/ppt-example/input/case.json
+cp minimal_task.md /tmp/ppt-example/input/task.md
+cp minimal_source.md /tmp/ppt-example/input/minimal_source.md
+cp minimal_workorder.json /tmp/ppt-example/input/slide-workorder.json
+
+python /skills/weekly-skill/scripts/run_pipeline.py \
+  --input /tmp/ppt-example/input \
+  --output /tmp/ppt-example/out \
+  --work /tmp/ppt-example/work
+```
+
+Expected honest outcome with no template and no Office renderer: a valid 3-slide bare 16:9 deck, verified evidence, `status=partial` because template inheritance is unverified and previews are layout proxies. With a template and LibreOffice/`office-renderer`, the same recipe can complete if every check passes.
+
+The locators in `minimal_workorder.json` are illustrative; the verifier will match quotes against the extracted chunks and flag/correct locator mismatches in `content_map.json`.
