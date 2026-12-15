@@ -29,8 +29,18 @@ from common import append_log, ensure_dir, now_iso, read_json, read_text, sha256
 from case_io import load_case
 from source_extract import extract_all
 from planner import auto_plan, normalize_ops, parse_edit_ops
-from verify_export import numeric_audit, render_deck, structural_checks, verify_evidence
+from verify_export import (
+    build_edit_content_map,
+    numeric_audit,
+    render_deck,
+    structural_checks,
+    verify_claim_grounding,
+    verify_deck_consistency,
+    verify_evidence,
+)
 from result_io import build_result, write_result
+from resource_probe import probe_resources
+from review_report import build_review_report
 
 # Prefer the full python-pptx implementation. If it is not installed (or the
 # fallback is explicitly forced for testing), use the standard-library OOXML
@@ -192,7 +202,7 @@ def _write_changes_md(path: Path, spec: dict[str, Any], workorder: dict[str, Any
             lines.append(f"- 第 {i} 页（{s.get('role')}）：{s.get('title')}。证据定位：{locs or '标题/来源索引页，无需单条证据'}。")
         lines.append("")
         lines.append("## 为什么 / Why\n")
-        lines.append("- 页序按“问题/目标—方法—每页一个结果主张—局限—结论—来源索引”组织；所有页面主张和要点均取自原文句子，未编造数字。")
+        lines.append("- 页序按“问题/目标—方法—每页一个结果主张—局限—结论—来源索引”组织；证据引文逐字匹配来源，页面主张可在保留数字、方向与否定关系的前提下压缩或改写。")
         lines.append("")
     lines.append("## 如何回退 / How to roll back\n")
     versions = version_history.get("versions") or []
@@ -248,6 +258,14 @@ def run(args: argparse.Namespace) -> int:
         spec = {"case_id": "unknown", "mode": "generate", "output_contract_keys": [], "output_contract": None}
         _log(log_path, f"STEP load_case ERROR {exc}")
     stage_times["load_case"] = round(time.time() - t0, 2)
+
+    # 1b) Discover platform-provided resources/environment hints early.
+    try:
+        resources = probe_resources(work_dir, spec.get("input_dir") or input_dir)
+        _log(log_path, f"STEP resource_probe found={resources.get('found')} renderer_candidates={len(resources.get('renderer_candidates') or [])} warnings={resources.get('warnings')}")
+    except Exception as exc:
+        resources = {"found": False, "warnings": [f"resource_probe_exception:{exc}"], "renderer_candidates": []}
+        _log(log_path, f"STEP resource_probe ERROR {exc}")
 
     # 2) Extract source text and figures.
     t0 = time.time()
@@ -343,12 +361,22 @@ def run(args: argparse.Namespace) -> int:
     # 5) Evidence + numeric + structural verification.
     t0 = time.time()
     try:
-        evidence_map, verification = verify_evidence(workorder, source_index)
+        if spec.get("mode") == "edit" and not (workorder.get("slides") or []):
+            edit_snapshot = snapshot_deck(pptx_path)
+            evidence_map, verification = build_edit_content_map(edit_snapshot, source_index, workorder)
+            _log(log_path, f"STEP evidence_verify edit_snapshot verified={verification.get('verified_items')} unmatched={verification.get('edit_unmatched_text_lines')}")
+        else:
+            evidence_map, verification = verify_evidence(workorder, source_index)
+            _log(log_path, f"STEP evidence_verify ok items={verification.get('verified_items')}/{verification.get('evidence_items')} unverified={verification.get('unverified_items')}")
+        claim_fidelity = verify_claim_grounding(workorder)
+        verification["claim_fidelity"] = claim_fidelity
+        verification["issues"].extend(claim_fidelity.get("issues") or [])
+        if any(i.get("severity") == "error" for i in claim_fidelity.get("issues") or []):
+            verification["claim_fidelity_errors"] = sum(1 for i in claim_fidelity.get("issues") or [] if i.get("severity") == "error")
         write_json(output_dir / "content_map.json", evidence_map)
-        _log(log_path, f"STEP evidence_verify ok items={verification.get('verified_items')}/{verification.get('evidence_items')} unverified={verification.get('unverified_items')}")
     except Exception as exc:
         evidence_map = {"schema_version": "content-map/v1", "case_id": spec.get("case_id"), "slides": [], "summary": {"slides": 0, "evidence_items": 0, "verified_items": 0, "unverified_items": 0, "issues": 0}}
-        verification = {"evidence_items": 0, "verified_items": 0, "unverified_items": 0, "all_content_slides_verified": False, "issues": [{"type": "evidence_verify_exception", "message": str(exc), "severity": "error"}]}
+        verification = {"evidence_items": 0, "verified_items": 0, "unverified_items": 0, "all_content_slides_verified": False, "claim_fidelity": {"issues": []}, "issues": [{"type": "evidence_verify_exception", "message": str(exc), "severity": "error"}]}
         write_json(output_dir / "content_map.json", evidence_map)
         _log(log_path, f"STEP evidence_verify ERROR {exc}")
     try:
@@ -380,6 +408,14 @@ def run(args: argparse.Namespace) -> int:
         diff = diff_snapshots({"slides": []}, final_snapshot, None)
     write_json(output_dir / "deck_diff.json", diff)
     _log(log_path, f"STEP deck_diff ok summary={diff.get('summary')}")
+    try:
+        deck_consistency = verify_deck_consistency(final_snapshot, workorder)
+        write_json(output_dir / "deck_consistency.json", deck_consistency)
+        _log(log_path, f"STEP deck_consistency checked={deck_consistency.get('checked')} issues={deck_consistency.get('issue_count')} passed={deck_consistency.get('passed')}")
+    except Exception as exc:
+        deck_consistency = {"checked": 0, "issue_count": 1, "passed": False, "issues": [{"type": "deck_consistency_exception", "message": str(exc), "severity": "error"}]}
+        write_json(output_dir / "deck_consistency.json", deck_consistency)
+        _log(log_path, f"STEP deck_consistency ERROR {exc}")
     stage_times["diff"] = round(time.time() - t0, 2)
 
     # 7) Render / export.
@@ -498,6 +534,10 @@ def run(args: argparse.Namespace) -> int:
         "build_report_path": str(output_dir / "build_report.json"),
         "structural_checks_path": str(output_dir / "structural_checks.json"),
         "numeric_audit_path": str(output_dir / "numeric_audit.json"),
+        "deck_consistency_path": str(output_dir / "deck_consistency.json"),
+        "resources_path": str(work_dir / "resources_detected.json"),
+        "review_report_path": str(output_dir / "review_report.json"),
+        "review_report_md_path": str(output_dir / "review_report.md"),
         "checks_path": str(output_dir / "checks.json"),
         "result_path": str(output_dir / "result.json"),
     })
@@ -506,8 +546,10 @@ def run(args: argparse.Namespace) -> int:
         "schema_version": "checks/v1",
         "case_id": spec.get("case_id"),
         "evidence": verification,
+        "claim_fidelity": verification.get("claim_fidelity") or {},
         "numeric_audit": numeric,
         "structural": structural,
+        "deck_consistency": deck_consistency,
         "render": render,
         "template": {
             "path": spec.get("template_path"),
@@ -524,6 +566,23 @@ def run(args: argparse.Namespace) -> int:
         "run_wall_seconds": round(time.time() - t_start, 2),
     }
     write_json(output_dir / "checks.json", pre_checks)
+    try:
+        review_report = build_review_report(
+            spec=spec,
+            workorder=workorder,
+            source_index=source_index,
+            figure_index=figure_index,
+            final_snapshot=final_snapshot,
+            checks=pre_checks,
+            output_dir=output_dir,
+            resources=resources,
+        )
+        pre_checks["review_report_summary"] = review_report.get("summary")
+        write_json(output_dir / "checks.json", pre_checks)
+        _log(log_path, f"STEP review_report warnings={len(review_report.get('warnings') or [])} quality_flags={review_report.get('summary', {}).get('quality_flag_count')}")
+    except Exception as exc:
+        review_report = {"summary": {"quality_flag_count": 0}, "warnings": [f"review_report_exception:{exc}"], "quality_flags": []}
+        _log(log_path, f"STEP review_report ERROR {exc}")
     write_json(output_dir / "build_report.json", {
         "mode": build_info.get("mode"),
         "engine": "fallback_ooxml" if USING_FALLBACK else "python-pptx",
@@ -553,6 +612,9 @@ def run(args: argparse.Namespace) -> int:
         paths=paths,
         diff=diff,
         op_results=build_info.get("ops") or [],
+        deck_consistency=deck_consistency,
+        review_report=review_report,
+        resources=resources,
     )
     write_result(output_dir, result)
     _log(log_path, f"FINISH status={result.get('status')} wall_seconds={round(time.time() - t_start, 2)}")

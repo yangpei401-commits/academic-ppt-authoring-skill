@@ -26,9 +26,12 @@ Supported operations:
 |---|---|---|
 | `set_title` | `slide`, `text` | Replace title text, keeping the title shape |
 | `set_subtitle` | `slide`, `text` | Replace subtitle placeholder text |
-| `replace_text` | `slide`, `find`, `replace`, optional `case_insensitive` | Replace within existing paragraphs, preserving first-run formatting |
-| `set_bullets` | `slide`, `bullets` | Replace body paragraph list with bullets |
+| `set_claim` | `slide`, `text`, optional `evidence` | Replace the main claim (first body paragraph) while keeping its formatting; authored claims may paraphrase only with verifiable evidence |
+| `replace_text` | `slide` or `scope:"all"`, `find`, `replace`, optional `case_insensitive` | Replace within existing paragraphs, preserving first-run formatting |
+| `set_bullets` | `slide`, `bullets` | Replace body paragraph list with bullets (with claim preserved if present) |
 | `append_bullets` | `slide`, `bullets` | Append bullet paragraphs to the body shape |
+| `delete_bullet` | `slide`, `index` or `text` | Delete one bullet paragraph without touching other content |
+| `compress_slide` | `slide`, optional `max_bullets` (default 2), optional `max_chars` | Deterministically drop excess bullets and optionally truncate the claim; records removed/truncated counts |
 | `set_notes` | `slide`, `text` | Replace speaker notes |
 | `add_notes` | `slide`, `text` | Append to existing speaker notes |
 | `delete_slide` | `slide` | Remove slide from presentation, drop its relationship/parts |
@@ -36,6 +39,12 @@ Supported operations:
 | `duplicate_slide` | `slide`, optional `to` | Duplicate slide and its notes; insert after source by default |
 | `insert_slide` | `after`/`to`/`slide`, `title`, `claim`, `bullets`, `notes`, optional `figure` | Insert a new slide |
 | `replace_image` | `slide`, `path` | Replace the first picture on the slide and aspect-fit the frame |
+
+- Supported operations:
+
+A `slide` value may be a list like `[2,3]` (or a natural-language range like "slides 2-4") for range-safe content ops; structural ops (`delete_slide`, `move_slide`, `duplicate_slide`) require a single slide. `replace_text` with `"scope": "all"` applies across the whole deck.
+
+Natural-language semantic requests (compress/expand, audience change, translation) cannot be safely invented by regex. Use the authoring workflow: `prepare_authoring_packet.py` -> Agent writes concise claims/bullets with verbatim evidence quotes -> `validate_workorder.py` -> `run_pipeline.py`; or use `set_claim` with explicit evidence metadata for targeted edits.
 
 ## Diff
 

@@ -1,6 +1,6 @@
 # Academic PPT Authoring Skill
 
-A reusable, deterministic Skill for evidence-traceable academic slide generation and part-level editing. It reads the actual paper/materials, template or starting deck, produces an editable `.pptx`, and writes a verifiable evidence map, numeric audit, speaker notes, slide diff, version history and `result.json`.
+A reusable, deterministic Skill for evidence-traceable academic slide generation and part-level editing. It reads the actual paper/materials, template or starting deck, produces an editable `.pptx`, and writes a verifiable evidence map, numeric audit, claim-fidelity check, speaker notes, slide diff, version history, advisory review report and `result.json`.
 
 ## Install
 
@@ -28,6 +28,8 @@ export OFFICE_RENDERER_CMD="office-renderer --input {input} --outdir {outdir}"
 
 Without a renderer, the output has clearly labelled Pillow layout-proxy previews, `render_status=proxy_only`, and `status=partial`; no PDF is claimed. `office-render`-style commands that return page images are accepted; when Pillow is available the Skill assembles `presentation.pdf` from those real rendered page images and records `pdf_assembled_from_real_office_rendered_images`.
 
+Runtime budgets can be capped with `PPT_OCR_BUDGET_SEC` (default 180) and `PPT_RENDER_BUDGET_SEC` (default 300), keeping the pipeline inside a 900-second harness budget even if a tool stalls. If `environment/resources.yaml` is present, its renderer hints are recorded in `resources_detected.json` and used before PATH discovery.
+
 ## Quick start
 
 ```bash
@@ -52,6 +54,18 @@ Common overrides:
 --language auto|en|zh
 ```
 
+Agent-authored (semantic rewrite / audience / translation) workflow:
+
+```bash
+python scripts/prepare_authoring_packet.py --input /input --work /app/work
+# Agent reads /app/work/authoring_packet.json and writes /app/work/slide-workorder.json
+python scripts/validate_workorder.py --workorder /app/work/slide-workorder.json --source-index /app/work/source_index.json --spec /app/work/case_contract.json
+python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
+python scripts/review_report.py --output /app/output
+```
+
+The evidence quote must remain verbatim; authored claims may be concise paraphrases/translations if numbers, direction and negation stay faithful.
+
 ## Directory layout
 
 ```text
@@ -63,15 +77,21 @@ submission/
 ├── requirements.txt
 ├── assets/
 │   └── bare_pptx_parts.json      # text-only base OOXML package (fallback)
+├── LICENSE
+├── CHANGELOG.md
 ├── scripts/
 │   ├── run_pipeline.py           # one-command orchestrator
 │   ├── case_io.py                # input/constraint/contract discovery
-│   ├── source_extract.py         # PDF/DOCX/CSV/XLSX/MD/images extraction
-│   ├── planner.py                # deterministic extractive planner + edit parser
+│   ├── source_extract.py         # PDF/DOCX/CSV/XLSX/MD/images + PDF page crops
+│   ├── planner.py                # extractive planner, doc-type roles + edit parser
 │   ├── pptx_kit.py               # python-pptx generate/edit/diff helpers
 │   ├── fallback_pptx.py          # stdlib OOXML fallback
-│   ├── verify_export.py          # evidence, numeric, structural checks + render
+│   ├── verify_export.py          # evidence, claim fidelity, numeric/table, deck consistency, render
 │   ├── result_io.py              # result.json + output_contract mirroring
+│   ├── resource_probe.py         # environment/resources.yaml discovery
+│   ├── prepare_authoring_packet.py
+│   ├── validate_workorder.py
+│   ├── review_report.py
 │   ├── rollback.py               # restore a version snapshot
 │   ├── check_env.py              # dependency report
 │   └── smoke_test.py             # synthetic local end-to-end test
@@ -79,13 +99,15 @@ submission/
 │   ├── evidence-and-verification.md
 │   ├── template-and-edit-rules.md
 │   ├── workorder-schema.md
+│   ├── authoring-playbook.md
 │   └── failure-catalog.md
 └── examples/
     ├── README.md
     ├── minimal_case.json
     ├── minimal_task.md
     ├── minimal_source.md
-    └── minimal_workorder.json
+    ├── minimal_workorder.json
+    └── edit_ops_example.json
 ```
 
 ## What it reads
@@ -101,14 +123,21 @@ submission/
 - `presentation.pptx`: editable deck.
 - `presentation.pdf` + `preview-XX.png`: real render when a renderer exists; otherwise `layout_proxy_XX.png` with explicit labelling.
 - `content_map.json`: per-slide claims, quotes, locators, verification flags.
-- `checks.json`: evidence, numeric audit, structural checks, render and template integrity.
-- `result.json`: contract-facing result; mirrors every requested `output_contract` key, with `null_reasons` where no value exists.
+- `checks.json`: evidence, claim fidelity, per-slide numeric/table audit, deck consistency, structural, render and template integrity.
+- `deck_consistency.json`: planned text vs actual PPTX snapshot.
+- `review_report.json` / `review_report.md`: advisory quality flags and next actions.
+- `result.json`: contract-facing result; mirrors every requested `output_contract` key, with `null_reasons` where no value exists; also exposes top-level `version_history`, `deck_diff`, `speaker_notes`, `ops`, `limitations`.
 - `deck_diff.json`, `changes.md`, `change_log.json`, `version_history.json`, `versions/`.
 - `speaker_notes.json`, `speaker_notes.md`, `plan.json`, `source_index.json`, `figure_index.json`, `build_report.json`, `run_log.md`.
 
 ## Design choices
 
-- **Extractive, not generative:** claims and bullets are verbatim source sentences; numeric tokens stay as written. Unmatched sentences are not paraphrased into new claims.
+- **Evidence-first, controlled paraphrase allowed:** evidence quotes are always verbatim source sentences; slide claims/bullets may be shortened, paraphrased, translated or audience-adapted by an Agent, while numeric, direction and negation fidelity are verified. The deterministic planner remains extractive by default.
+- **Content contract:** each slide's numbers are checked only against its own evidence quotes/locators and metadata; table cells are checked against real source table cells; actual built PPTX text is compared back to the plan.
+- **Doc-type adaptation:** review/survey and theory papers get different slide-role sequences from empirical papers; titles avoid journal headers and figure captions.
+- **Real figures only:** embedded/input images reveal captions and locators; vector/multi-panel figures can be saved as clearly labelled real PDF page crops (`kind=page_crop`), never redrawn.
+- **Runtime discipline:** OCR and renderer attempts have total time budgets; `resources.yaml` hints are discovered when available; OCR/renderer gaps stay explicit.
+- **Semantic edit ops:** in addition to titles/bullets/notes/images/slides, edits support `set_claim`, `delete_bullet`, `compress_slide`, multi-slide ranges and whole-deck replacement; ambiguous clauses remain in `ops_unparsed`.
 - **Layout inheritance:** generate mode opens the provided template, removes only example slides, and keeps masters/layouts/theme unchanged. Integrity is checked at the XML-part hash level.
 - **Part-level editing:** edit mode copies the starting deck and changes only requested shapes/slides; a before/after snapshot produces the per-slide diff. Operations that cannot be matched are recorded rather than guessed.
 - **Honest export:** Office/PDF rendering is verified; without it the result is `partial` and previews are labelled proxies. Structural, evidence and numeric checks remain available.
@@ -123,7 +152,7 @@ The included synthetic test is self-contained and does not use any official benc
 python scripts/smoke_test.py --root /tmp/ppt-smoke
 ```
 
-It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. See `SUBMISSION.md` for the local test results and limitations.
+It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. Additional local regression scripts test strict per-slide numeric audit, table-cell auditing, claim paraphrase/rejection, PDF page crops (fake-PyMuPDF fixture), doc-type role sequences, authoring validation, new edit ops in both engines and resource discovery. See `SUBMISSION.md` for local test results and limitations.
 
 ## Rollback
 
@@ -136,6 +165,7 @@ python scripts/rollback.py \
 
 ## Limits
 
-- OCR and PDF table/layout extraction depend on the host tools and source quality.
-- The deterministic planner is a conservative baseline; authoring a better `slide-workorder.json` and rerunning is the intended way to improve narrative quality without relaxing evidence checks.
-- No new statistics or plots are invented. Only supplied results and real images/tables are used.
+- OCR and PDF table/layout extraction depend on the host tools and source quality; vector figure page crops need PyMuPDF, otherwise embedded-raster extraction remains.
+- The deterministic planner is a conservative baseline; authoring a better `slide-workorder.json` via `authoring_packet.json` and rerunning is the intended way to improve narrative/audience/language quality without relaxing evidence checks.
+- The advisory review report is heuristic and may flag false positives; official scoring happens only on the platform.
+- No new statistics or plots are invented. Only supplied results and real images/tables/page crops are used.

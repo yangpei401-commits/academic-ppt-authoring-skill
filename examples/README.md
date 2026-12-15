@@ -20,3 +20,5 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 Expected honest outcome with no template and no Office renderer: a valid 3-slide bare 16:9 deck, verified evidence, `status=partial` because template inheritance is unverified and previews are layout proxies. With a template and LibreOffice/`office-renderer`, the same recipe can complete if every check passes.
 
 The locators in `minimal_workorder.json` are illustrative; the verifier will match quotes against the extracted chunks and flag/correct locator mismatches in `content_map.json`.
+
+`edit_ops_example.json` is an illustrative edit-mode op list (not tied to a real starting deck): it shows `set_claim`, `delete_bullet`, `compress_slide`, multi-slide/whole-deck replacement and notes updates. For semantic audience/language rewrites, follow `references/authoring-playbook.md` and validate the authored workorder with `scripts/validate_workorder.py` before building.

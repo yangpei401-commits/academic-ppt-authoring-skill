@@ -1,0 +1,17 @@
+{
+  "schema_version": "slide-workorder/v1",
+  "case_id": "synthetic-edit-example",
+  "mode": "edit",
+  "language": "en",
+  "notes": "Illustrative edit ops only; run with an actual starting deck and verify evidence quotes for set_claim.",
+  "ops": [
+    {"op": "set_title", "slide": 2, "text": "Background & gap"},
+    {"op": "set_claim", "slide": 2, "text": "A concise paraphrase that keeps numbers and direction."},
+    {"op": "delete_bullet", "slide": 2, "index": 2},
+    {"op": "compress_slide", "slide": 4, "max_bullets": 1},
+    {"op": "replace_text", "slide": 3, "find": "old term", "replace": "new term"},
+    {"op": "replace_text", "scope": "all", "find": "Preliminary", "replace": "Final"},
+    {"op": "add_notes", "slide": 5, "text": "Presenter reminder: point to the evidence locator."}
+  ],
+  "ops_unparsed": []
+}

@@ -33,20 +33,35 @@ Each content slide carries an `evidence` list. A claim item and each support bul
 
 Matching normalizes whitespace, case and punctuation before substring comparison. Ellipsis quotes (`...` or `…`) are matched segment by segment. Quotes never match by semantic similarity.
 
-## Numeric audit
+## Claim fidelity (controlled paraphrase/translation)
+
+Evidence quotes stay verbatim. An Agent-authored `claim` may be shortened, paraphrased, translated or audience-adapted; `verify_claim_grounding()` checks the claim's `role=claim` evidence quote:
+
+- numbers in the claim must appear in that quote/locator (error),
+- increase/decrease direction must not flip (error),
+- negation/limitation must not be added or dropped around a directional claim (warning),
+- same-language low lexical overlap is a warning; cross-language translation is exempt from lexical overlap.
+
+The full evidence quote is still stored in `content_map.json`, so a reader can inspect the exact source sentence behind any paraphrase.
+
+## Numeric and table audit
 
 Numeric tokens are extracted from slide `title`, `claim`, `bullets` and `notes`.
 
-Allowed tokens come from:
+Allowed tokens for each slide come only from:
 
-- source chunks,
-- evidence quotes and locators,
-- real figure locators/captions,
+- that slide's evidence quotes and locators,
+- that slide's real figure/table locators and captions,
 - task metadata such as title, audience, case id, footer,
-- source document names,
+- source document names and extracted title candidates,
 - small integers `1..40` for slide/role numbering.
 
-Numbers in the slide's own claim/title are **not** added to the allowed set, so a fabricated number in a claim is flagged. Errors have severity `error`; note-only issues have `warning`.
+This is deliberately **per-slide**: a number that exists only on another page/source is not allowed here. Slide claim/title text is never added to the allowed set. Errors have severity `error`; note-only issues have `warning`. Every non-empty table cell is also checked against real source table cells; fabricated numeric table cells are errors.
+
+## Deck and edit-mode consistency
+
+- `verify_deck_consistency()` compares planned title/claim/bullets/notes with the actual built PPTX snapshot (`deck_consistency.json`).
+- In edit mode, `content_map.json` is rebuilt from the final deck snapshot and matched line-by-line against source chunks; unmatched inherited/edited text is listed in `unmatched_text` and counted in `verification.edit_unmatched_text_lines`, not silently treated as sourced.
 
 ## Structural checks
 
@@ -57,6 +72,8 @@ Numbers in the slide's own claim/title are **not** added to the allowed set, so 
 - Image aspect ratio preserved; image bounds inside the slide.
 - Template master/layout/theme XML hashes unchanged (generate mode).
 - Edit ops that failed are reported.
+- Renderer manifest missing fonts and blank preview pages are recorded as warnings when available.
+- `PPT_OCR_BUDGET_SEC` and `PPT_RENDER_BUDGET_SEC` cap worst-case OCR/render attempts; budget exhaustion is reported explicitly.
 
 ## Render status
 

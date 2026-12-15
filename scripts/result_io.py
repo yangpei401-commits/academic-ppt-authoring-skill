@@ -68,14 +68,30 @@ def map_contract_key(key: str, contract: Any, ctx: dict[str, Any]) -> tuple[Any,
         return ctx.get("outcome") or ("success" if ctx.get("status") == "complete" else ctx.get("status")), "outcome"
     if nk in {"summary", "abstract", "conclusion"}:
         return ctx.get("summary"), "summary"
-    if any(tok in nk for tok in ("editable", "pptx", "presentation", "sourcefile", "sourceartifact", "editableartifact")) and not any(tok in nk for tok in ("content", "preview", "notes")):
+    if any(tok in nk for tok in ("editable", "pptx", "presentation", "sourcefile", "sourceartifact", "editableartifact", "deck")) and not any(tok in nk for tok in ("content", "preview", "notes", "diff")):
         if wants_list:
             return [ctx.get("editable_source")], "path_list"
         return ctx.get("editable_source"), "editable_source_path"
     if any(tok in nk for tok in ("exportartifact", "exported", "exportpdf", "renderpdf", "pdf", "renderedfile")) and not any(tok in nk for tok in ("preview", "check")):
         return ctx.get("export_artifact"), "export_artifact_path"
-    if any(tok in nk for tok in ("contentmap", "evidencemap", "pagemap", "slidemap", "evidence")):
+    if any(tok in nk for tok in ("contentmap", "evidencemap", "pagemap", "slidemap", "evidence", "pageevidence", "slideevidence", "citationmap", "sourcemap")):
         return path_or_obj(ctx.get("content_map_path"), ctx.get("content_map"))
+    if nk in {"limitations", "limitation", "caveats"}:
+        return ctx.get("limitations") or ctx.get("uncertainty"), "limitations_list"
+    if any(tok in nk for tok in ("qualityreport", "reviewreport", "selfreview", "review")):
+        return path_or_obj(ctx.get("review_report_path"), ctx.get("review_report")), "review_report"
+    if any(tok in nk for tok in ("ops", "editlog", "operationlog")) and "unparsed" not in nk:
+        if wants_obj:
+            return {"ops": ctx.get("ops"), "unparsed": ctx.get("ops_unparsed")}, "ops_object"
+        return ctx.get("ops"), "ops_list"
+    if "unparsed" in nk:
+        return ctx.get("ops_unparsed"), "ops_unparsed_list"
+    if "deckconsistency" in nk:
+        return ctx.get("deck_consistency"), "deck_consistency_object"
+    if "claimfidelity" in nk:
+        return ctx.get("claim_fidelity"), "claim_fidelity_object"
+    if "resources" in nk or "environment" in nk:
+        return ctx.get("resources_detected"), "resources_object"
     if any(tok in nk for tok in ("compliance", "check", "validation", "qa")):
         return ctx.get("compliance_checks"), "checks_object"
     if any(tok in nk for tok in ("exception", "error", "warning")):
@@ -122,7 +138,11 @@ def map_contract_key(key: str, contract: Any, ctx: dict[str, Any]) -> tuple[Any,
         return ctx.get(nk), "case_scalar"
     if "template" in nk:
         return ctx.get("template_summary"), "template_object"
-    if "note" in nk:
+    if "speakernotes" in nk or "notes" in nk:
+        if wants_list:
+            return ctx.get("speaker_notes") or [], "speaker_notes_list"
+        if wants_obj:
+            return {"path": ctx.get("speaker_notes_path"), "slides": ctx.get("speaker_notes") or []}, "speaker_notes_object"
         return ctx.get("speaker_notes_path"), "notes_path"
     if nk in {"model", "runtime", "runstatusdetail", "method"}:
         return ctx.get("method_summary"), "method_summary"
@@ -151,10 +171,16 @@ def build_result(
     op_results: list[dict[str, Any]] | None = None,
     status_override: str | None = None,
     fatal_errors: list[str] | None = None,
+    deck_consistency: dict[str, Any] | None = None,
+    review_report: dict[str, Any] | None = None,
+    resources: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     output_dir = Path(output_dir)
     fatal_errors = fatal_errors or []
     op_results = op_results or build_info.get("ops") or []
+    deck_consistency = deck_consistency or {"checked": 0, "issue_count": 0, "passed": True, "issues": []}
+    review_report = review_report or {"summary": {"quality_flag_count": 0}, "warnings": [], "quality_flags": []}
+    resources = resources or {}
 
     build_warnings = list(build_info.get("warnings") or [])
     render_errors = list(render.get("errors") or [])
@@ -180,6 +206,11 @@ def build_result(
         partial_reasons.append(f"numeric_audit_issues:{sum(1 for i in numeric_issues if i.get('severity') == 'error')}")
     if not structural.get("passed", False) or any(i.get("severity") == "error" for i in structural_issues):
         partial_reasons.append("structural_check_failed")
+    if deck_consistency.get("passed") is False or any(i.get("severity") == "error" for i in deck_consistency.get("issues") or []):
+        partial_reasons.append("deck_plan_consistency_failed")
+    claim_fidelity = verification.get("claim_fidelity") or {}
+    if any(i.get("severity") == "error" for i in claim_fidelity.get("issues") or []):
+        partial_reasons.append("claim_fidelity_issues")
     if structural.get("template_master_unchanged") is False:
         partial_reasons.append("template_master_changed")
     if render.get("render_status") != "rendered":
@@ -220,6 +251,12 @@ def build_result(
     for issue in structural_issues:
         if issue.get("severity") == "error":
             exceptions.append(f"structural: {issue.get('type')} {issue.get('detail') or ''}".strip())
+    for issue in deck_consistency.get("issues") or []:
+        if issue.get("severity") == "error":
+            exceptions.append(f"deck_consistency: {issue.get('type')} slide {issue.get('slide')} {issue.get('field') or ''}".strip())
+    for issue in claim_fidelity.get("issues") or []:
+        if issue.get("severity") == "error":
+            exceptions.append(f"claim_fidelity: {issue.get('type')} slide {issue.get('slide')}")
     for r in failed_ops:
         exceptions.append(f"edit_op_failed: #{r.get('index')} {r.get('op')} slide {r.get('slide')} {r.get('detail')}")
     for clause in unparsed_ops:
@@ -241,6 +278,10 @@ def build_result(
         uncertainties.append("Some edit instructions could not be parsed conservatively and were not executed: " + "; ".join(str(x)[:160] for x in unparsed_ops[:5]))
     if verification.get("unverified_items", 0) > 0:
         uncertainties.append(f"{verification['unverified_items']} evidence item(s) did not match the extracted source text verbatim; see content_map.json issues.")
+    if verification.get("edit_unmatched_text_lines", 0) > 0:
+        uncertainties.append(f"Edit-mode snapshot mapping: {verification.get('edit_unmatched_text_lines')} text line(s) in the final deck were not found verbatim in source_index; they are listed as unmatched_text in content_map.json.")
+    if deck_consistency.get("passed") is False:
+        uncertainties.append("Built deck text did not fully match the planned title/claim/bullets/notes; see deck_consistency.json.")
     if any(i.get("severity") == "error" for i in numeric_issues):
         uncertainties.append("Some numeric tokens on slides were not found verbatim in the source; see checks.numeric_audit.")
     if any("figure" in w for w in build_warnings) or not figure_index.get("figures"):
@@ -278,9 +319,14 @@ def build_result(
         "evidence": verification,
         "numeric_audit": numeric,
         "structural": structural,
+        "deck_consistency": deck_consistency,
+        "claim_fidelity": claim_fidelity,
+        "review_report": review_report.get("summary") or {},
+        "resources": {"found": resources.get("found"), "path": resources.get("path"), "warnings": resources.get("warnings") or []},
         "render": {
             "render_status": render.get("render_status"),
             "renderer": render.get("renderer"),
+            "renderer_manifest": render.get("renderer_manifest") or {},
             "pdf_path": render.get("pdf_path"),
             "pdf_page_count": render.get("pdf_page_count"),
             "preview_count": len(render.get("preview_files") or []),
@@ -397,6 +443,18 @@ def build_result(
         "source_index": {"path": paths.get("source_index_path")},
         "preview_files": render.get("preview_files") or [],
         "preview_kind": render.get("preview_kind"),
+        "version_history": read_json(paths.get("version_history_path"), {}),
+        "speaker_notes": read_json(paths.get("speaker_notes_path"), {}).get("slides", []),
+        "deck_diff": diff or {},
+        "speaker_notes": read_json(paths.get("speaker_notes_path"), {}).get("slides", []),
+        "ops": op_results,
+        "ops_unparsed": unparsed_ops,
+        "deck_consistency": deck_consistency,
+        "claim_fidelity": claim_fidelity,
+        "review_report": review_report,
+        "review_report_path": paths.get("review_report_path"),
+        "limitations": uncertainties,
+        "resources_detected": resources,
         "method_summary": method_summary,
     }
 
@@ -421,6 +479,16 @@ def build_result(
         "sources": sources,
         "slide_plan": workorder.get("slides") or [],
         "change_records": change_records,
+        "version_history": ctx["version_history"],
+        "deck_diff": ctx["deck_diff"],
+        "speaker_notes": ctx["speaker_notes"],
+        "ops": ctx["ops"],
+        "ops_unparsed": ctx["ops_unparsed"],
+        "deck_consistency": ctx["deck_consistency"],
+        "claim_fidelity": ctx["claim_fidelity"],
+        "review_report": ctx["review_report"],
+        "limitations": ctx["limitations"],
+        "resources_detected": ctx["resources_detected"],
         "artifacts": artifacts,
         "render": render_summary,
         "template": template_summary,

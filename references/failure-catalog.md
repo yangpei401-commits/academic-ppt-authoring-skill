@@ -14,8 +14,19 @@
 | `evidence_quote_not_found` | `checks.evidence.issues` | Quote not in extracted chunks. Fix source extraction or quote; do not paraphrase. |
 | `slide_has_unverified_evidence` | `checks.evidence.issues` | At least one evidence item on a content slide is unverified. |
 | `content_slide_missing_evidence` | `checks.evidence.issues` | Content slide has no evidence item; only allowed for title/source/appendix when marked optional. |
-| `numeric_token_not_in_source` | `checks.numeric_audit.issues` | Slide number not found in source/evidence/metadata; remove or correct it. |
-| `numeric_token_not_in_source_notes` | `checks.numeric_audit.issues` | Warning only; notes contain a number not found in source. |
+| `numeric_token_not_in_source` | `checks.numeric_audit.issues` | Slide number not allowed by that slide's evidence/locators/metadata; remove or correct it. A number from another page is not allowed. |
+| `numeric_token_not_in_source_notes` | `checks.numeric_audit.issues` | Warning only; notes contain a number not found in per-slide evidence/metadata. |
+| `table_cell_not_in_source` | `checks.numeric_audit.issues` | A table cell value is not present in a real source table cell; do not fabricate table data. |
+| `claim_numeric_not_in_evidence` / `claim_direction_changed` | `checks.claim_fidelity.issues` | Authored paraphrase/translation changed a number or flipped increase/decrease; restore the quote's facts. |
+| `claim_negation_added` / `claim_negation_dropped` | `checks.claim_fidelity.issues` | Warning: claim changed negation/limitation around a directional statement; review against the quote. |
+| `deck_title_missing` / `deck_claim_missing` / `deck_bullet_missing` | `checks.deck_consistency.issues` | Built PPTX text does not contain planned content; check builder/engine or rerun. |
+| `edit_unmatched_text_lines` | `verification` / `content_map` | Edit-mode final deck text not found verbatim in source; listed per slide as `unmatched_text`. |
+| `ocr_budget_exhausted` | `source_index.warnings` | OCR stopped early; treat scanned-page coverage as partial. |
+| `render_budget_exhausted` | `checks.render.errors` | Renderer attempts hit the total budget; render/export may be incomplete. |
+| `figure_locator_unverified` | `checks.evidence.issues` | Figure label/caption not confirmed on the cited page; verify locator. |
+| `blank_preview_page:N` | `checks.render.warnings` | Rendered page is nearly blank; inspect layout. |
+| `renderer_manifest_missing_fonts` | `checks.render.warnings` | Renderer reported missing fonts; check visual substitution. |
+| `resources_yaml_not_found` | `checks.resources.warnings` | `environment/resources.yaml` absent; PATH/known renderer discovery used. |
 | `slide_count_mismatch` | `checks.structural.issues` | Deck count differs from exact requested count. |
 | `missing_speaker_notes` | `checks.structural.issues` | A slide lacks notes; add notes in workorder. |
 | `unresolved_placeholder_text` | `checks.structural.issues` | Text contains "Click to add", "Lorem ipsum", "TODO", "TBD". |
@@ -30,9 +41,10 @@
 ## Triage order
 
 1. `result.json`: `status`, `compliance_checks.partial_reasons`, `exceptions`, `uncertainty`.
-2. `checks.json`: evidence, numeric, structural, render, template.
-3. `build_report.json`: engine, warnings, ops, template integrity.
-4. `run_log.md`: stage timing and exceptions.
-5. `deck_diff.json` / `changes.md`: what changed in edit mode.
+2. `checks.json`: evidence, claim fidelity, numeric/table audit, deck consistency, structural, render, resources, template.
+3. `review_report.md`: advisory quality flags and next actions.
+4. `build_report.json`: engine, warnings, ops, template integrity.
+5. `run_log.md`: stage timing and exceptions.
+6. `deck_diff.json` / `changes.md`: what changed in edit mode.
 
 Do not mark a run complete merely because a PPTX exists. Complete requires the requested evidence, checks, render/export and template/edit requirements to pass or be explicitly satisfied.

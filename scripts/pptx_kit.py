@@ -26,7 +26,7 @@ from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 from lxml import etree
 
-from common import cjk_ratio, ensure_dir, normalize_ws, sha256_bytes, sha256_text, truncate_text
+from common import cjk_ratio, ensure_dir, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
 
 try:
     from PIL import Image  # type: ignore
@@ -539,8 +539,11 @@ def _find_body_shapes(slide: Any, exclude: set[int] | None = None) -> list[Any]:
     exclude = exclude or set()
     out: list[Any] = []
     title = _find_title_shape(slide)
+    title_el = getattr(title, "_element", None) if title is not None else None
     for sh in _iter_shapes(slide.shapes):
-        if id(sh) in exclude or sh is title:
+        if id(sh) in exclude:
+            continue
+        if title is not None and (sh is title or (title_el is not None and getattr(sh, "_element", None) is title_el)):
             continue
         t = _get_ph_type(sh)
         if t in TITLE_TYPES or t in SUBTITLE_TYPES or t in PICTURE_TYPES or t in META_TYPES:
@@ -1233,6 +1236,89 @@ def _insert_slide_from_op(prs: Presentation, op: dict[str, Any], style: dict[str
     return True, "inserted", new_idx
 
 
+def _body_shape_for_edit(prs: Presentation, slide: Any, style: dict[str, Any], force_name: bool = False) -> tuple[Any, bool]:
+    title = _find_title_shape(slide)
+    candidates = _find_body_shapes(slide, exclude={id(title)} if title is not None else set())
+    if candidates:
+        return candidates[0], force_name
+    return _textbox_in_content(prs, slide, style), True
+
+
+def _set_claim_on_slide(prs: Presentation, slide: Any, text: str, style: dict[str, Any], force_name: bool = False) -> None:
+    body, force = _body_shape_for_edit(prs, slide, style, force_name)
+    tf = body.text_frame
+    first = tf.paragraphs[0] if tf.paragraphs else None
+    if first is None:
+        first = tf.add_paragraph()
+    runs = list(first.runs)
+    if runs:
+        runs[0].text = text
+        for r in runs[1:]:
+            r._r.getparent().remove(r._r)
+    else:
+        r = first.add_run()
+        r.text = text
+        if force:
+            _apply_font(r, style, size=style.get("claim_size", 20.0), bold=True, color=style.get("accent"), force_name=True)
+        else:
+            r.font.bold = True
+            try:
+                r.font.color.rgb = style.get("accent")
+            except Exception:
+                pass
+
+
+def _delete_bullet_on_slide(prs: Presentation, slide: Any, style: dict[str, Any], index: int | None = None, text: str | None = None) -> tuple[bool, str, int]:
+    body, _ = _body_shape_for_edit(prs, slide, style)
+    tf = body.text_frame
+    paras = list(tf.paragraphs)
+    if len(paras) <= 1:
+        return False, "no_bullets_to_delete", 0
+    first_is_claim = any(getattr(r.font, "bold", False) for r in paras[0].runs)
+    offset = 1 if first_is_claim and len(paras) > 1 else 0
+    target = None
+    if index is not None:
+        pos = offset + index - 1
+        if 0 <= pos < len(paras):
+            target = paras[pos]
+    elif text:
+        nt = normalize_match(text)
+        for p in paras[offset:]:
+            if nt and nt in normalize_match(p.text or ""):
+                target = p
+                break
+    if target is None:
+        return False, "bullet_not_found", 0
+    target._p.getparent().remove(target._p)
+    return True, "bullet_deleted", len(paras) - 1
+
+
+def _compress_slide_on_slide(prs: Presentation, slide: Any, style: dict[str, Any], max_bullets: int = 2, max_chars: int | None = None) -> tuple[int, bool, int]:
+    body, _ = _body_shape_for_edit(prs, slide, style)
+    tf = body.text_frame
+    paras = list(tf.paragraphs)
+    if not paras:
+        return 0, False, 0
+    first_is_claim = len(paras) > 1 and any(getattr(r.font, "bold", False) for r in paras[0].runs)
+    offset = 1 if first_is_claim else 0
+    removed = 0
+    for p in paras[offset + max(0, max_bullets):]:
+        if p.text.strip():
+            removed += 1
+        p._p.getparent().remove(p._p)
+    truncated = False
+    if max_chars and first_is_claim and paras[0].runs:
+        from common import truncate_text as _trunc
+        new_text, was_trunc = _trunc(paras[0].text or "", max_chars)
+        if was_trunc:
+            runs = list(paras[0].runs)
+            runs[0].text = new_text
+            for r in runs[1:]:
+                r._r.getparent().remove(r._r)
+            truncated = True
+    return removed, truncated, len([p for p in tf.paragraphs[offset:] if p.text.strip()])
+
+
 def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str, Any], spec: dict[str, Any], template_used: bool, used_layouts: dict[int, int]) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for i, op in enumerate(ops or [], start=1):
@@ -1272,6 +1358,18 @@ def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str
                 results.append(res)
                 continue
 
+            if op.get("scope") == "all" and name == "replace_text":
+                find = op.get("find") or op.get("old") or op.get("text") or ""
+                repl = op.get("replace") if "replace" in op else op.get("new", op.get("replacement", ""))
+                total = 0
+                if find:
+                    for s_all in prs.slides:
+                        total += _replace_in_slide(s_all, find, str(repl), case_insensitive=bool(op.get("case_insensitive")))
+                res["status"] = "completed" if total else "failed"
+                res["detail"] = f"replaced_{total}_occurrences_all_slides"
+                results.append(res)
+                continue
+
             src = op.get("slide")
             slide = _get_slide(prs, src) if isinstance(src, int) else None
             if slide is None:
@@ -1280,7 +1378,42 @@ def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str
                 continue
             before = _slide_text_before(slide)
 
-            if name == "set_title":
+            if name == "set_claim":
+                text = op.get("text") or op.get("claim") or op.get("value") or ""
+                if not text:
+                    res["detail"] = "empty_claim_text"
+                else:
+                    _set_claim_on_slide(prs, slide, str(text), style, force_name=not template_used)
+                    res["status"] = "completed"
+                    res["detail"] = "claim_updated"
+                    if op.get("evidence"):
+                        res["evidence"] = op.get("evidence")
+            elif name == "delete_bullet":
+                idx_val = op.get("index", op.get("bullet_index", op.get("number")))
+                try:
+                    idx_val = int(idx_val) if idx_val is not None else None
+                except Exception:
+                    idx_val = None
+                ok, detail, remaining = _delete_bullet_on_slide(prs, slide, style, index=idx_val, text=op.get("text") or op.get("match"))
+                res["status"] = "completed" if ok else "failed"
+                res["detail"] = detail
+                res["remaining_bullets"] = remaining
+            elif name == "compress_slide":
+                try:
+                    max_b = int(op.get("max_bullets", op.get("max_items", 2)))
+                except Exception:
+                    max_b = 2
+                try:
+                    max_c = int(op.get("max_chars")) if op.get("max_chars") else None
+                except Exception:
+                    max_c = None
+                removed, truncated, remaining = _compress_slide_on_slide(prs, slide, style, max_bullets=max_b, max_chars=max_c)
+                res["status"] = "completed"
+                res["detail"] = f"removed_{removed}_bullets_remaining_{remaining}" + ("_claim_truncated" if truncated else "")
+                res["removed_bullets"] = removed
+                res["remaining_bullets"] = remaining
+                res["claim_truncated"] = truncated
+            elif name == "set_title":
                 text = op.get("text") or op.get("value") or op.get("title") or ""
                 if not text:
                     res["detail"] = "empty_title_text"

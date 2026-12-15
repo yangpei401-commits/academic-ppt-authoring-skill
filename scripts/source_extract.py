@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -163,12 +164,20 @@ def _pdf_pages(path: Path, work_dir: Path) -> tuple[list[str], str, list[str]]:
         code, _, err = _run([pdftoppm, "-png", "-r", "150", str(path), str(prefix)], timeout=180)
         imgs = sorted(ocr_dir.glob("page-*.png"))
         if code == 0 and imgs:
+            ocr_budget = float(os.environ.get("PPT_OCR_BUDGET_SEC", "180"))
+            ocr_start = time.time()
             pages = []
             for img in imgs[:30]:
-                code, out, err2 = _run([tesseract, str(img), "stdout", "-l", "eng+chi_sim"], timeout=90)
+                elapsed = time.time() - ocr_start
+                if elapsed >= ocr_budget:
+                    warnings.append("ocr_budget_exhausted")
+                    break
+                remaining = max(10, int(ocr_budget - elapsed))
+                code, out, err2 = _run([tesseract, str(img), "stdout", "-l", "eng+chi_sim"], timeout=min(90, remaining))
                 if code != 0:
                     # Some containers ship only the English traineddata.
-                    code, out, err2 = _run([tesseract, str(img), "stdout", "-l", "eng"], timeout=90)
+                    remaining = max(10, int(ocr_budget - (time.time() - ocr_start)))
+                    code, out, err2 = _run([tesseract, str(img), "stdout", "-l", "eng"], timeout=min(90, remaining))
                 pages.append(_clean_text(out) if code == 0 else "")
             if any(pages):
                 warnings.append("ocr_used_for_scanned_pdf")
@@ -213,6 +222,42 @@ def _pdf_blocks(page_text: str) -> list[tuple[str, str]]:
     return blocks
 
 
+def _title_candidate_from_lines(lines: list[str]) -> str:
+    bad = re.compile(
+        r"(arxiv|doi\b|https?://|www\.|proceedings|conference|journal|volume\b|vol\.\s*\d|copyright|©|"
+        r"preprint|published as|under review|accepted (at|to)|ieee|acm|springer|elsevier|"
+        r"^\s*(abstract|摘要|fig(?:ure)?\.?\s*\d|table\s*\d)\b)",
+        re.I,
+    )
+    best = ""
+    best_score = -1e9
+    for idx, line in enumerate(lines[:24]):
+        s = normalize_ws(line)
+        if not s or len(s) < 8 or len(s) > 190:
+            continue
+        if _looks_like_heading(s) or bad.search(s):
+            continue
+        num_count = sum(ch.isdigit() for ch in s)
+        if num_count > max(4, len(s) * 0.25):
+            continue
+        if s.endswith((".", "。")) and len(s) > 120:
+            continue
+        # Titles usually come early; do not let a long abstract sentence win.
+        score = 62 - idx * 4
+        if 18 <= len(s) <= 120:
+            score += 18
+        if re.search(r"[A-Za-z]", s) and sum(ch.isupper() for ch in s) >= 2:
+            score += 5
+        if s.endswith((".", "。", "?", "？", "!", "！")):
+            score -= 10
+        if re.match(r"^(we|this|these|our|the)\s+", s, re.I) and len(s) > 60:
+            score -= 14
+        score -= num_count * 3
+        if score > best_score:
+            best, best_score = s, score
+    return best
+
+
 def _extract_pdf_text(path: Path, source_id: str, work_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     pages, method, warnings = _pdf_pages(path, work_dir)
     chunks: list[dict[str, Any]] = []
@@ -237,11 +282,7 @@ def _extract_pdf_text(path: Path, source_id: str, work_dir: Path) -> tuple[list[
             })
     title_candidate = ""
     if pages:
-        for line in pages[0].splitlines()[:12]:
-            s = normalize_ws(line)
-            if 6 <= len(s) <= 180 and not _looks_like_heading(s):
-                title_candidate = s
-                break
+        title_candidate = _title_candidate_from_lines(pages[0].splitlines())
     meta = {"kind": "pdf", "pages": len(pages), "extraction_method": method, "warnings": warnings, "title_candidate": title_candidate or path.stem}
     return chunks, [], meta
 
@@ -518,6 +559,7 @@ def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[
             doc = fitz.open(str(path))
             for pno, page in enumerate(doc, start=1):
                 page_rect = page.rect
+                page_start = len(figures)
                 blocks = page.get_text("blocks")
                 caption_blocks: list[tuple[float, float, float, float, str]] = []
                 for b in blocks:
@@ -588,6 +630,53 @@ def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[
                         "extraction": "pymupdf_embedded_image",
                     })
                     seen_hashes[digest] = len(figures) - 1
+                # Vector/multi-panel figures often have no embedded raster at all.
+                # Save a labelled crop of the real PDF page around the caption.
+                page_added = figures[page_start:]
+                if caption_blocks and not any(f.get("caption") for f in page_added):
+                    for ci, (cx0, cy0, cx1, cy1, ctext) in enumerate(caption_blocks[:2], start=1):
+                        try:
+                            cm = CAPTION_RE.match(ctext)
+                            label = ""
+                            if cm:
+                                label = f"{cm.group(1).replace('Figure', 'Fig.').rstrip('.')} {cm.group(2)}"
+                            margin = page_rect.width * 0.05
+                            left = max(page_rect.x0 + 4, min(cx0, margin))
+                            right = min(page_rect.x1 - 4, page_rect.x1 - margin)
+                            top = max(page_rect.y0 + 4, cy0 - page_rect.height * 0.46)
+                            bottom = min(page_rect.y1 - 4, cy1 + page_rect.height * 0.10)
+                            if bottom - top < 90:
+                                top = max(page_rect.y0 + 4, bottom - page_rect.height * 0.35)
+                            clip = fitz.Rect(left, top, right, bottom)
+                            pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), clip=clip, alpha=False)
+                            data = pix.tobytes("png")
+                            digest = sha256_bytes(data)
+                            if digest in seen_hashes:
+                                continue
+                            fname = f"{source_id}_p{pno}_crop{ci}.png"
+                            out_path = figure_dir / fname
+                            out_path.write_bytes(data)
+                            figures.append({
+                                "id": f"fig-{len(figures) + 1:03d}",
+                                "path": str(out_path),
+                                "source_id": source_id,
+                                "source_path": str(path),
+                                "locator": f"p.{pno} page crop" + (f" ({label})" if label else ""),
+                                "label": label,
+                                "caption": ctext[:500],
+                                "confidence": "medium" if label else "low",
+                                "width": pix.width,
+                                "height": pix.height,
+                                "sha256": digest,
+                                "insertable": True,
+                                "kind": "page_crop",
+                                "content_kind": "table" if ctext.lower().lstrip().startswith("table") else "figure",
+                                "extraction": "pymupdf_page_crop",
+                                "crop_box": [round(left, 1), round(top, 1), round(right, 1), round(bottom, 1)],
+                            })
+                            seen_hashes[digest] = len(figures) - 1
+                        except Exception as crop_exc:
+                            warnings.append(f"page_crop_failed:p{pno}:{crop_exc}")
             doc.close()
             if figures:
                 return figures, warnings

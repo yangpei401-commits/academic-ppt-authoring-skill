@@ -20,6 +20,8 @@ ROLE_LABELS = {
         "aim": "Objective & scope",
         "methods": "Approach & methods",
         "result": "Key finding",
+        "landscape": "Landscape & taxonomy",
+        "theme": "Key theme & evidence",
         "evidence": "Evidence detail",
         "limitation": "Limitations & caveats",
         "conclusion": "Conclusion & take-home message",
@@ -32,6 +34,8 @@ ROLE_LABELS = {
         "aim": "研究目标与范围",
         "methods": "方法与设计",
         "result": "主要发现",
+        "landscape": "研究版图与分类",
+        "theme": "关键主题与证据",
         "evidence": "证据细节",
         "limitation": "局限与注意事项",
         "conclusion": "结论与要点",
@@ -45,6 +49,8 @@ ROLE_CUES = {
     "aim": r"aim|objective|here we|we investigate|we examine|we test|purpose|this study|本研究|目的|探究",
     "methods": r"method|we used|we performed|we analyzed|participants|samples|dataset|model|measured|protocol|实验|方法|纳入|样本|数据",
     "result": r"result|show|found|increase|decrease|improve|reduce|significant|p\s*[<=>]|compared|association|correlation|表明|结果|提高|降低|显著|发现",
+    "landscape": r"review|survey|taxonomy|landscape|category|categories|classif|framework|approach|overview|综述|版图|分类|框架|进展|梳理",
+    "theme": r"theme|evidence|studies|findings|synthesis|challenge|opportunity|promising|emerging|主题|证据|研究|进展|挑战|机会|趋势",
     "limitation": r"limitation|however|caveat|future|further work|not established|局限|不足|未来|有待",
     "conclusion": r"conclusion|conclude|suggest|imply|demonstrate|in summary|overall|结论|表明|提示|总之",
 }
@@ -154,6 +160,8 @@ def _candidates(source_index: dict[str, Any], spec: dict[str, Any]) -> list[dict
 
 def _pick(pool: list[dict[str, Any]], used: set[str], role: str, prefer_section: str | None = None) -> dict[str, Any] | None:
     cue = ROLE_CUES.get(role, "")
+    used_texts = [c["text"] for c in pool if c["hash"] in used]
+    used_chunks = {c.get("chunk_id") for c in pool if c["hash"] in used and c.get("chunk_id")}
     scored: list[tuple[float, int, dict[str, Any]]] = []
     for c in pool:
         if c["hash"] in used:
@@ -168,6 +176,18 @@ def _pick(pool: list[dict[str, Any]], used: set[str], role: str, prefer_section:
             s += 3.0
         if prefer_section and prefer_section.lower() in section:
             s += 4.0
+        # Diversity: penalize candidates that nearly repeat an already-reserved
+        # claim and candidates drawn from the same source chunk.
+        wc = _words(c["text"])
+        max_ov = 0.0
+        for ut in used_texts:
+            wu = _words(ut)
+            if wc and wu:
+                max_ov = max(max_ov, len(wc & wu) / max(1, min(len(wc), len(wu))))
+        if max_ov > 0.45:
+            s -= 6.0 * max_ov
+        if c.get("chunk_id") in used_chunks:
+            s -= 1.5
         if role in {"background", "question", "aim"}:
             if re.search(ROLE_CUES["result"], text) and not has_role_cue:
                 s -= 4.5
@@ -195,6 +215,13 @@ def _pick(pool: list[dict[str, Any]], used: set[str], role: str, prefer_section:
                 s += 4.0
             if "abstract" in section or "摘要" in section:
                 s += 1.0
+        elif role in {"landscape", "theme"}:
+            if re.search(r"review|survey|discussion|conclusion|综述|讨论|结论", section):
+                s += 2.0
+            if role == "landscape" and re.search(r"review|survey|taxonomy|landscape|overview|综述|版图|分类", text, re.I):
+                s += 4.0
+            if role == "theme" and re.search(r"studies|findings|evidence|challenge|opportunity|主题|证据|挑战|趋势", text, re.I):
+                s += 3.0
         scored.append((s, c["chunk_order"], c))
     if not scored:
         return None
@@ -322,7 +349,45 @@ def _slide_from_candidates(
     }
 
 
-def _role_sequence(n: int) -> list[str]:
+def _detect_doc_type(source_index: dict[str, Any], spec: dict[str, Any]) -> str:
+    chunks = source_index.get("chunks", [])
+    text = " ".join(str(c.get("text") or "") for c in chunks[:80]).lower()
+    sections = " ".join(str(c.get("section") or "") for c in chunks).lower()
+    blob = text + " " + sections
+    review_hits = len(re.findall(r"systematic review|literature review|scoping review|review article|survey|taxonomy|research landscape|综述|研究进展|文献综述|研究现状", blob, re.I))
+    theory_hits = len(re.findall(r"\btheorem\b|\bproof\b|\bproposition\b|\blemma\b|\baxiom\b|\bcorollary\b|定理|证明|命题|公理|理论框架", blob, re.I))
+    method_hits = len(re.findall(r"\bmethods?\b|\bexperiment\b|\bparticipants?\b|\bsamples?\b|\bwe (used|performed|collected|measured|trained)\b|方法|实验|样本|纳入|测量", blob, re.I))
+    result_hits = len(re.findall(r"\bresults?\b|\bwe (found|show|observed|report)\b|结果|发现|表明", blob, re.I))
+    if review_hits >= 2 and method_hits <= 2:
+        return "review"
+    if theory_hits >= 2 and method_hits <= 1 and result_hits <= 1:
+        return "theory"
+    return "empirical"
+
+
+def _role_sequence(n: int, doc_type: str = "empirical") -> list[str]:
+    if doc_type == "review":
+        if n <= 3:
+            return ["title", "background", "conclusion"][:n]
+        if n == 4:
+            return ["title", "background", "theme", "conclusion"]
+        if n == 5:
+            return ["title", "background", "landscape", "theme", "conclusion"]
+        if n < 6:
+            n = 6
+        theme_count = max(0, n - 6)
+        return ["title", "background", "landscape"] + ["theme"] * theme_count + ["limitation", "conclusion", "sources"]
+    if doc_type == "theory":
+        if n <= 3:
+            return ["title", "background", "conclusion"][:n]
+        if n == 4:
+            return ["title", "background", "result", "conclusion"]
+        if n == 5:
+            return ["title", "background", "aim", "result", "conclusion"]
+        if n == 6:
+            return ["title", "background", "aim", "result", "limitation", "conclusion"]
+        result_count = max(1, n - 6)
+        return ["title", "background", "aim"] + ["result"] * result_count + ["limitation", "conclusion", "sources"]
     if n <= 3:
         return ["title", "result", "conclusion"][:n]
     if n == 4:
@@ -346,7 +411,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
     mode = spec.get("mode", "generate")
     if mode == "edit":
         ops, unparsed = parse_edit_ops(spec.get("task_text", ""))
-        all_ops = normalize_ops(spec.get("case_ops", [])) + ops
+        all_ops = normalize_ops(normalize_ops(spec.get("case_ops", [])) + ops)
         return {
             "schema_version": "slide-workorder/v1",
             "case_id": spec.get("case_id"),
@@ -397,7 +462,8 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             "slides": slides, "ops": [], "planning": {"generated_by": "deterministic_extractive_planner", "warnings": warnings},
         }
 
-    roles = _role_sequence(n)
+    doc_type = _detect_doc_type(source_index, spec)
+    roles = _role_sequence(n, doc_type)
     used: set[str] = set()
     used_figs: set[str] = set()
     slides: list[dict[str, Any]] = []
@@ -421,7 +487,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
     if not title_text:
         title_text = docs[0]["name"].rsplit(".", 1)[0].replace("_", " ").replace("-", " ") if docs else "Academic Presentation"
 
-    content_roles = {"background", "question", "aim", "methods", "result", "limitation", "conclusion"}
+    content_roles = {"background", "question", "aim", "methods", "result", "limitation", "conclusion", "landscape", "theme"}
     role_plan: list[tuple[str, dict[str, Any] | None]] = [(role, None) for role in roles]
     used: set[str] = set()
 
@@ -429,13 +495,13 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
     # Reserve conclusion/limitation/background/method claims before result claims so
     # a conclusion sentence is not consumed as "Key finding 2" and a method sentence
     # is not left for the conclusion slide. Slide order in role_plan is unchanged.
-    priority = {"conclusion": 0, "limitation": 1, "background": 2, "aim": 3, "methods": 4, "question": 5, "result": 6}
+    priority = {"conclusion": 0, "limitation": 1, "background": 2, "landscape": 3, "aim": 4, "methods": 5, "question": 6, "theme": 7, "result": 8}
     order = sorted(range(len(roles)), key=lambda i: priority.get(roles[i], 99))
     for pos in order:
         role = roles[pos]
         if role not in content_roles:
             continue
-        preferred = {"result": "result", "methods": "method", "limitation": "limitation", "conclusion": "conclusion"}.get(role)
+        preferred = {"result": "result", "methods": "method", "limitation": "limitation", "conclusion": "conclusion", "theme": "discussion", "landscape": "review"}.get(role)
         main = _pick(candidates, used, role, prefer_section=preferred)
         if main is None:
             main = _pick(candidates, used, "result")
@@ -508,9 +574,11 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             # same-paragraph or same-section sentences may be used as supports.
             same_chunk = [c for c in candidates if c["chunk_id"] == main["chunk_id"] and c["hash"] not in used and c["hash"] != main["hash"]]
             same_chunk.sort(key=lambda c: abs(c["sentence_index"] - main["sentence_index"]))
-            same_section = [c for c in candidates if c.get("section") == main.get("section") and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"]]
+            same_section = [c for c in candidates if main.get("section") and c.get("section") == main.get("section") and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"]]
             same_section.sort(key=lambda c: -c["score"])
-            for c in same_chunk + same_section:
+            adjacent = [c for c in candidates if c.get("source_id") == main.get("source_id") and abs(int(c.get("chunk_order", 0)) - int(main.get("chunk_order", 0))) <= 1 and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"]]
+            adjacent.sort(key=lambda c: (abs(int(c.get("chunk_order", 0)) - int(main.get("chunk_order", 0))), -c["score"]))
+            for c in same_chunk + same_section + adjacent:
                 if len(supports) >= 2:
                     break
                 if c["hash"] in used:
@@ -553,7 +621,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             t, rows = chosen_table
             target = None
             for cand in reversed(slides):
-                if cand.get("role") in {"result", "evidence"} and not cand.get("figure") and not cand.get("table") and cand.get("claim"):
+                if cand.get("role") in {"result", "evidence", "theme"} and not cand.get("figure") and not cand.get("table") and cand.get("claim"):
                     target = cand
                     break
             if target is None:
@@ -593,12 +661,14 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
         "ops": [],
         "planning": {
             "generated_by": "deterministic_extractive_planner",
+            "doc_type": doc_type,
+            "roles": roles,
             "candidate_sentences": len(candidates),
             "figures_considered": len(figures),
             "figures_bound": len([s for s in slides if s.get("figure")]),
             "tables_bound": tables_bound,
             "warnings": warnings,
-            "rule": "All claims and bullets are verbatim source sentences; no paraphrase or invented numeric values.",
+            "rule": "Baseline claims and bullets are verbatim source sentences; authored workorders may paraphrase only when evidence quotes stay verbatim and numeric/direction/negation fidelity passes verification.",
         },
     }
 
@@ -621,6 +691,9 @@ OP_ALIASES = {
     "replace_text": "replace_text", "replace": "replace_text", "替换文本": "replace_text", "替换": "replace_text",
     "set_bullets": "set_bullets", "replace_bullets": "set_bullets", "set_body": "set_bullets", "修改正文": "set_bullets",
     "append_bullets": "append_bullets", "add_bullets": "append_bullets", "添加要点": "append_bullets",
+    "set_claim": "set_claim", "replace_claim": "set_claim", "rewrite_claim": "set_claim", "设置主张": "set_claim", "改写主张": "set_claim",
+    "delete_bullet": "delete_bullet", "remove_bullet": "delete_bullet", "删除要点": "delete_bullet",
+    "compress_slide": "compress_slide", "compress": "compress_slide", "shorten_slide": "compress_slide", "压缩页面": "compress_slide", "精简页面": "compress_slide",
     "set_notes": "set_notes", "replace_notes": "set_notes", "设置备注": "set_notes",
     "add_notes": "add_notes", "append_notes": "add_notes", "add_note": "add_notes", "添加备注": "add_notes", "备注": "add_notes",
     "delete_slide": "delete_slide", "remove_slide": "delete_slide", "删除页": "delete_slide", "删除幻灯片": "delete_slide",
@@ -629,6 +702,35 @@ OP_ALIASES = {
     "replace_image": "replace_image", "set_image": "replace_image", "替换图片": "replace_image",
     "insert_slide": "insert_slide", "add_slide": "insert_slide", "新增页": "insert_slide", "插入页": "insert_slide",
 }
+
+
+SAFE_RANGE_OPS = {
+    "set_title", "set_subtitle", "replace_text", "set_bullets", "append_bullets",
+    "set_notes", "add_notes", "replace_image", "set_claim", "delete_bullet", "compress_slide",
+}
+
+
+def _expand_slide_values(val: Any) -> list[int]:
+    if val is None or isinstance(val, bool):
+        return []
+    if isinstance(val, int):
+        return [val] if val >= 1 else []
+    if isinstance(val, list):
+        out: list[int] = []
+        for x in val:
+            out.extend(_expand_slide_values(x))
+        return out
+    if isinstance(val, str):
+        s = val.strip()
+        if s.lower() in {"all", "*", "all_slides", "全部"}:
+            return []
+        m = re.search(r"(\d+)\s*[-–—~到至]\s*(\d+)", s)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a <= b and b - a <= 50:
+                return list(range(a, b + 1))
+        return [int(x) for x in re.findall(r"\d+", s)]
+    return []
 
 
 def normalize_ops(raw_ops: list[Any] | None) -> list[dict[str, Any]]:
@@ -640,15 +742,25 @@ def normalize_ops(raw_ops: list[Any] | None) -> list[dict[str, Any]]:
         op = OP_ALIASES.get(str(op_raw).strip().lower(), OP_ALIASES.get(str(op_raw).strip(), str(op_raw).strip().lower()))
         item = dict(raw)
         item["op"] = op
-        slide = _parse_slide_no(raw.get("slide", raw.get("slide_number", raw.get("page", raw.get("slideIndex")))))
-        if slide is not None:
-            item["slide"] = slide
+        raw_slide = raw.get("slide", raw.get("slide_number", raw.get("page", raw.get("slideIndex"))))
+        if isinstance(raw_slide, str) and raw_slide.strip().lower() in {"all", "*", "all_slides", "全部", "整个演示文稿"}:
+            item.pop("slide", None)
+            item["scope"] = "all"
+            out.append(item)
+            continue
+        slides = _expand_slide_values(raw_slide)
+        if slides:
+            if op in SAFE_RANGE_OPS and len(slides) > 1:
+                for s in slides:
+                    it = dict(item)
+                    it["slide"] = s
+                    out.append(it)
+                continue
+            item["slide"] = slides[0]
         if "to" in raw:
             to = _parse_slide_no(raw.get("to"))
             if to is not None:
                 item["to"] = to
-        if "slide_count" not in raw and op == "insert_slide":
-            pass
         out.append(item)
     return out
 
@@ -663,15 +775,16 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
     ops: list[dict[str, Any]] = []
     unparsed: list[str] = []
     text = task_text or ""
-    page_re = re.compile(r"(?:第\s*(\d+)\s*(?:页|张)|(?:slide|page|p\.)\s*(\d+))", re.I)
+    page_re = re.compile(r"(?:第\s*(\d+)\s*(?:页|张)|(?:slides?|pages?|p\.)\s*(\d+))", re.I)
+    range_re = re.compile(r"(?:(?:slides?|pages?)\s*(\d+)\s*[-–—~到至]\s*(\d+)|第\s*(\d+)\s*[-–—~到至]\s*(\d+)\s*(?:页|张))", re.I)
     edit_verb_re = re.compile(
-        r"改|换|替换|删除|删去|移除|移动|移到|移至|添加|增加|插入|复制|备注|讲稿|标题|图片|要点|"
-        r"\b(?:edit|replace|remove|delete|move|add|duplicate|copy|insert|set|change|update|append|retitle|subtitle|notes?|bullets?|image|title)\b",
+        r"改|换|替换|删除|删去|移除|移动|移到|移至|添加|增加|插入|复制|备注|讲稿|标题|图片|要点|压缩|精简|缩短|主张|观点|"
+        r"\b(?:edit|replace|remove|delete|move|add|duplicate|copy|insert|set|change|update|append|retitle|subtitle|notes?|bullets?|image|title|compress|shorten|condense|claim)\b",
         re.I,
     )
     action_re = re.compile(
-        r"标题|副标题|替换|删除|删去|移除|移动|移到|移至|复制|备注|讲稿|图片|要点|插入|"
-        r"\b(?:title|subtitle|replace|delete|remove|move|duplicate|copy|notes?|image|bullets?|insert|append|set|change)\b",
+        r"标题|副标题|替换|删除|删去|移除|移动|移到|移至|复制|备注|讲稿|图片|要点|插入|压缩|精简|缩短|主张|观点|"
+        r"\b(?:title|subtitle|replace|delete|remove|move|duplicate|copy|notes?|image|bullets?|insert|append|set|change|compress|shorten|condense|claim)\b",
         re.I,
     )
     quote_re = re.compile(r"[“\"「『']([^”\"」』']+)[”\"」』']")
@@ -697,36 +810,101 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
 
     for piece in pieces:
         pm = page_re.search(piece)
-        if not pm:
+        rm = range_re.search(piece)
+        if not pm and not rm:
+            gm = re.search(r"(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+)$", piece, re.I)
+            if not gm:
+                gm = re.search(r"(?:将|把)?\s*(.+?)\s*(?:替换为|替换成|改成|改为)\s*(.+)$", piece, re.I)
+            if gm and re.search(r"(all\s+slides?|whole\s+deck|entire\s+deck|全篇|全部|整个演示|所有页)", piece, re.I) and re.search(r"(替换|replace|change|改为|改成)", piece, re.I):
+                find, repl = gm.group(1).strip(" “”\"'「」『』"), gm.group(2).strip(" .,，。;；:：“”\"'「」『』")
+                qfind, qrepl = quote_re.search(gm.group(1)), quote_re.search(gm.group(2))
+                if qfind:
+                    find = qfind.group(1)
+                if qrepl:
+                    repl = qrepl.group(1)
+                if find:
+                    ops.append({"op": "replace_text", "scope": "all", "find": find, "replace": repl, "reason": piece})
+                    continue
             # Only report clauses that look actionable; skip generic task prose.
             if action_re.search(piece):
                 unparsed.append(piece)
             continue
-        slide = int(pm.group(1) or pm.group(2))
-        before = piece[:pm.start()].rstrip(" ，,：:")
+        if rm:
+            a = rm.group(1) or rm.group(3)
+            b = rm.group(2) or rm.group(4)
+            slide_targets = list(range(int(a), int(b) + 1)) if a and b and int(a) <= int(b) else [int(pm.group(1) or pm.group(2)) if pm else 1]
+            slide = slide_targets[0]
+            span = rm.span()
+        else:
+            slide = int(pm.group(1) or pm.group(2))
+            slide_targets = [slide]
+            span = pm.span()
+        before = piece[:span[0]].rstrip(" ，,：:")
         before = re.sub(r"\b(?:on|for|in|at|to)\s*$", "", before, flags=re.I).strip()
-        after = piece[pm.end():].strip(" ，,：:的")
+        after = piece[span[1]:].strip(" ，,：:的")
         rest = (before + " " + after).strip(" ，,：:。.;；")
 
+        def emit(op_obj: dict[str, Any]) -> None:
+            targets = slide_targets if op_obj.get("op") in SAFE_RANGE_OPS else [slide]
+            for target in targets:
+                o = dict(op_obj)
+                o["slide"] = target
+                ops.append(o)
+
         # Delete slide
-        if re.search(r"^(?:删除|删去|移除|delete|remove)\b", rest, re.I) and not re.search(r"(要点|文字|备注|图片|bullet|text|note|image)", rest, re.I):
-            ops.append({"op": "delete_slide", "slide": slide, "reason": piece})
+        if re.search(r"^(?:删除|删去|移除|delete|remove)\b", rest, re.I) and not re.search(r"(要点|文字|备注|图片|bullet|text|note|image|claim)", rest, re.I):
+            emit({"op": "delete_slide", "reason": piece})
             continue
         # Move slide
         if re.search(r"(移动|移到|移至|\bmove\b)", rest, re.I):
             targets = [int(x) for pair in page_re.findall(rest) for x in pair if x]
             if not targets:
-                m = re.search(r"(?:to|到|至)\s*(?:第\s*)?(\d+)\s*(?:页|张)?", rest, re.I)
+                m = re.search(r"(?:to|到|至)\s*(?:position|slot|index|位置|第)?\s*(\d+)\s*(?:页|张)?", rest, re.I)
                 if m:
                     targets = [int(m.group(1))]
             targets = [t for t in targets if t != slide]
             if targets:
-                ops.append({"op": "move_slide", "slide": slide, "to": targets[-1], "reason": piece})
+                emit({"op": "move_slide", "to": targets[-1], "reason": piece})
                 continue
         # Duplicate slide
         if re.search(r"(复制|\b(?:duplicate|copy)\b)", rest, re.I):
-            ops.append({"op": "duplicate_slide", "slide": slide, "reason": piece})
+            emit({"op": "duplicate_slide", "reason": piece})
             continue
+        # Compress/shorten a slide (deterministic: drop excess bullets, optionally
+        # byte-limit the claim; never invents replacement content).
+        if re.search(r"(压缩|精简|缩短|\b(?:compress|shorten|condense)\b)", rest, re.I):
+            m = re.search(r"(?:to|为|到)?\s*(\d+)\s*(?:bullets?|条|点)", rest, re.I)
+            if not m:
+                m = re.search(r"(?:to|为|到)\s*(\d+)", rest, re.I)
+            max_bullets = max(0, int(m.group(1))) if m else 2
+            mc = re.search(r"(\d+)\s*(?:chars?|characters?|字符|字)", rest, re.I)
+            op_obj: dict[str, Any] = {"op": "compress_slide", "max_bullets": max_bullets, "reason": piece}
+            if mc:
+                op_obj["max_chars"] = max(40, int(mc.group(1)))
+            emit(op_obj)
+            continue
+        # Delete one bullet by index or quoted text.
+        if re.search(r"(要点|\bbullets?\b)", rest, re.I) and re.search(r"(删除|删去|移除|\b(?:delete|remove)\b)", rest, re.I):
+            idx_m = re.search(r"(?:第\s*(\d+)\s*(?:条|个)?|(?:bullet|要点)\s*#?\s*(\d+)|(?:delete|remove)\s+(\d+)(?:st|nd|rd|th)?)", rest, re.I)
+            q = quote_re.search(rest)
+            if idx_m:
+                idx_val = int(idx_m.group(1) or idx_m.group(2) or idx_m.group(3))
+                emit({"op": "delete_bullet", "index": idx_val, "reason": piece})
+                continue
+            if q:
+                emit({"op": "delete_bullet", "text": q.group(1).strip(), "reason": piece})
+                continue
+        # Set/replace the main claim.
+        if re.search(r"(\bclaim\b|核心主张|主要观点|主张|核心句|main\s+message|key\s+message)", rest, re.I) and re.search(r"(改|换|替换|设为|设置为|变成|replace|set|change|update|rewrite|to|as)", rest, re.I):
+            q = quote_re.search(rest)
+            if q:
+                new_text = q.group(1).strip()
+            else:
+                m = re.search(r"(?:改为|改成|改作|替换为|设为|设置为|变成|to|as)\s*[:：]?\s*(.+)$", rest, re.I)
+                new_text = m.group(1).strip(" .,，。;；") if m else ""
+            if new_text:
+                emit({"op": "set_claim", "text": new_text, "reason": piece})
+                continue
         # Subtitle (check before title because "subtitle" contains "title")
         if re.search(r"(副标题|subtitle)", rest, re.I) and re.search(r"(改|换|设为|设置为|变成|replace|set|change|update|to|as)", rest, re.I):
             q = quote_re.search(rest)
@@ -736,7 +914,7 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 m = re.search(r"(?:改为|改成|改作|替换为|设为|设置为|变成|to|as)\s*[:：]?\s*(.+)$", rest, re.I)
                 new_text = m.group(1).strip(" ，,。") if m else ""
             if new_text:
-                ops.append({"op": "set_subtitle", "slide": slide, "text": new_text, "reason": piece})
+                emit({"op": "set_subtitle", "text": new_text, "reason": piece})
                 continue
         # Title
         if re.search(r"(标题|\btitle\b)", rest, re.I) and re.search(r"(改|换|设为|设置为|变成|replace|set|change|update|retitle|to|as)", rest, re.I):
@@ -747,7 +925,7 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 m = re.search(r"(?:改为|改成|改作|替换为|设为|设置为|变成|to|as)\s*[:：]?\s*(.+)$", rest, re.I)
                 new_text = m.group(1).strip(" .,，。;；") if m else ""
             if new_text:
-                ops.append({"op": "set_title", "slide": slide, "text": new_text, "reason": piece})
+                emit({"op": "set_title", "text": new_text, "reason": piece})
                 continue
         # Notes
         if re.search(r"(备注|讲稿|\bnotes?\b)", rest, re.I):
@@ -763,7 +941,7 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 ).strip(" .,，。;；")
             if note_text:
                 op = "set_notes" if re.search(r"(改为|改成|设置|\bset\b|\breplace\b|\bupdate\b)", rest, re.I) else "add_notes"
-                ops.append({"op": op, "slide": slide, "text": note_text, "reason": piece})
+                emit({"op": op, "text": note_text, "reason": piece})
                 continue
         # General replace_text: A 替换为 B / replace A with B / change A to B
         m = re.search(r"(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+)$", rest, re.I)
@@ -778,14 +956,14 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
             if qrepl:
                 repl = qrepl.group(1)
             if find:
-                ops.append({"op": "replace_text", "slide": slide, "find": find, "replace": repl, "reason": piece})
+                emit({"op": "replace_text", "find": find, "replace": repl, "reason": piece})
                 continue
         # Bullets
         if re.search(r"(要点|正文|\bbullets?\b|\bcontent\b)", rest, re.I):
             qs = [q.strip() for q in quote_re.findall(rest)]
             if qs:
                 op = "set_bullets" if re.search(r"(改为|改成|替换|\bset\b|\breplace\b)", rest, re.I) else "append_bullets"
-                ops.append({"op": op, "slide": slide, "bullets": qs, "reason": piece})
+                emit({"op": op, "bullets": qs, "reason": piece})
                 continue
         unparsed.append(piece)
     return ops, unparsed

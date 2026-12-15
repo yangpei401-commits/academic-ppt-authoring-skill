@@ -23,11 +23,11 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 | Field | Type | Meaning |
 |---|---|---|
 | `id` | string | `S1`, `S2`, ... |
-| `role` | string | `title`, `background`, `question`, `aim`, `methods`, `result`, `evidence`, `limitation`, `conclusion`, `sources` |
+| `role` | string | `title`, `background`, `question`, `aim`, `methods`, `result`, `landscape`, `theme`, `evidence`, `limitation`, `conclusion`, `sources` |
 | `title` | string | slide title |
 | `subtitle` | string | title-slide subtitle |
-| `claim` | string | one-sentence takeaway, normally a verbatim source sentence |
-| `bullets` | list[string] | support bullets, verbatim source sentences |
+| `claim` | string | one-sentence takeaway; may be a concise paraphrase/translation of its evidence quote if numbers, direction and negation stay faithful |
+| `bullets` | list[string] | support bullets; verbatim or controlled paraphrase with the same fidelity rule |
 | `evidence` | list[object] | quote/locator items; see below |
 | `figure` | object/null | real figure metadata |
 | `table` | object/null | real source table metadata |
@@ -46,7 +46,7 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 }
 ```
 
-`role` is `claim` or `support`. Quotes should be copied exactly from extracted text; truncation should use `…` only at sentence-level boundaries and the full quote should stay in the evidence map where possible.
+`role` is `claim` or `support`. Quotes must be copied exactly from extracted text; truncation should use `…` only at sentence-level boundaries and the full quote should stay in the evidence map where possible. The `claim` value on the slide may be shortened, paraphrased, translated or audience-adapted, but its numbers, increase/decrease direction and negation are checked against the `claim` evidence quote; `validate_workorder.py` reports failures before building.
 
 ## Figure object
 
@@ -61,7 +61,7 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 }
 ```
 
-Only real files are inserted. `confidence` and overlap matching are recorded by the planner; low-confidence candidates are not forced onto slides.
+Only real files are inserted. `kind` may be `raster` (embedded/input image) or `page_crop` (labelled real PDF page crop produced by PyMuPDF for vector/multi-panel figures). `confidence` and overlap matching are recorded by the planner; low-confidence candidates are not forced onto slides. Figure locators are checked against label/caption text on the cited page when page chunks exist.
 
 ## Table object
 
@@ -76,11 +76,11 @@ Only real files are inserted. `confidence` and overlap matching are recorded by 
 }
 ```
 
-Tables are copied from the extracted source table. Auto-planning binds one only when the source is tabular or the task mentions a table, and limits it to 2-6 columns and 10 rows.
+Tables are copied from the extracted source table. Auto-planning binds one only when the source is tabular or the task mentions a table, and limits it to 2-6 columns and 10 rows. `numeric_audit` verifies every non-empty table cell against real source table cells (not just prose text); fabricated cells are errors.
 
 ## Edit op object
 
-Every op has `op` (or alias `operation`/`action`/`type`) and `slide` (1-based). See `template-and-edit-rules.md` for the field table and semantics.
+Every op has `op` (or alias `operation`/`action`/`type`) and `slide` (1-based), except whole-deck `replace_text` with `"scope": "all"`. `slide` may be a list such as `[2,3]` for range-safe content ops. See `template-and-edit-rules.md` for the field table and semantics; new semantic ops are `set_claim`, `delete_bullet` and `compress_slide`.
 
 ## Contract mapping
 

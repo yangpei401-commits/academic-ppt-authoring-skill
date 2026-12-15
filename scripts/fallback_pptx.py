@@ -23,7 +23,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-from common import cjk_ratio, ensure_dir, normalize_ws, sha256_bytes, sha256_text, truncate_text
+from common import cjk_ratio, ensure_dir, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
 
 NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -1276,6 +1276,88 @@ def _replace_image_fallback(parts: dict[str, bytes], slide_path: str, image_path
     return True, "image_replaced_at_xml_level"
 
 
+def _first_para_is_claim(paras: list[ET.Element]) -> bool:
+    if len(paras) <= 1:
+        return False
+    first = paras[0]
+    for rpr in first.findall(".//a:rPr", NS):
+        if rpr.get("b") in ("1", "true"):
+            return True
+    return False
+
+
+def _set_claim_sp(sp: ET.Element, text: str) -> bool:
+    tx = sp.find("./p:txBody", NS)
+    if tx is None:
+        return False
+    paras = tx.findall("./a:p", NS)
+    if not paras:
+        return False
+    first = paras[0]
+    ts = first.findall(".//a:t", NS)
+    if ts:
+        ts[0].text = text
+        for t in ts[1:]:
+            t.text = ""
+    else:
+        r = ET.SubElement(first, _q(NS_A, "r"))
+        t = ET.SubElement(r, _q(NS_A, "t"))
+        t.text = text
+    return True
+
+
+def _delete_bullet_sp(sp: ET.Element, index: int | None = None, text: str | None = None) -> tuple[bool, str, int]:
+    tx = sp.find("./p:txBody", NS)
+    if tx is None:
+        return False, "body_not_found", 0
+    paras = tx.findall("./a:p", NS)
+    if len(paras) <= 1:
+        return False, "no_bullets_to_delete", 0
+    offset = 1 if _first_para_is_claim(paras) else 0
+    target = None
+    if index is not None:
+        pos = offset + index - 1
+        if 0 <= pos < len(paras):
+            target = paras[pos]
+    elif text:
+        nt = normalize_match(text)
+        for p in paras[offset:]:
+            pt = "".join(t.text or "" for t in p.findall(".//a:t", NS))
+            if nt and nt in normalize_match(pt):
+                target = p
+                break
+    if target is None:
+        return False, "bullet_not_found", 0
+    tx.remove(target)
+    return True, "bullet_deleted", len(tx.findall("./a:p", NS)) - offset
+
+
+def _compress_sp(sp: ET.Element, max_bullets: int = 2, max_chars: int | None = None) -> tuple[int, bool, int]:
+    tx = sp.find("./p:txBody", NS)
+    if tx is None:
+        return 0, False, 0
+    paras = tx.findall("./a:p", NS)
+    if not paras:
+        return 0, False, 0
+    offset = 1 if _first_para_is_claim(paras) else 0
+    removed = 0
+    for p in paras[offset + max(0, max_bullets):]:
+        pt = "".join(t.text or "" for t in p.findall(".//a:t", NS))
+        if pt.strip():
+            removed += 1
+        tx.remove(p)
+    truncated = False
+    if max_chars and offset == 1:
+        first = tx.findall("./a:p", NS)[0]
+        full = "".join(t.text or "" for t in first.findall(".//a:t", NS))
+        if len(full) > max_chars:
+            new, _ = truncate_text(full, max_chars)
+            _set_claim_sp(sp, new)
+            truncated = True
+    remaining = len([p for p in tx.findall("./a:p", NS)[offset:] if "".join(t.text or "" for t in p.findall(".//a:t", NS)).strip()])
+    return removed, truncated, remaining
+
+
 def build_edit_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[str, Any], out_path: str | os.PathLike[str], work_dir: str | os.PathLike[str]) -> dict[str, Any]:
     starting = spec.get("starting_deck_path")
     if not starting or not Path(starting).exists():
@@ -1324,6 +1406,20 @@ def build_edit_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index
                     _move_sld_id(parts, new_idx, after); new_idx = after
             res.update({"status": "completed", "detail": "inserted", "new_slide_index": new_idx})
             results.append(res); continue
+        if op.get("scope") == "all" and name == "replace_text":
+            find = op.get("find") or op.get("old") or op.get("text") or ""
+            repl = op.get("replace") if "replace" in op else op.get("new", op.get("replacement", ""))
+            total = 0
+            if find:
+                for _, _, spath in _slide_parts_ordered(parts):
+                    r = _parse(parts[spath])
+                    cnt = _replace_text_paragraphs(r, find, str(repl), bool(op.get("case_insensitive")))
+                    if cnt:
+                        parts[spath] = _xml_bytes(r)
+                        total += cnt
+            res["status"] = "completed" if total else "failed"
+            res["detail"] = f"replaced_{total}_occurrences_all_slides"
+            results.append(res); continue
         ordered = _slide_parts_ordered(parts)
         idx = op.get("slide")
         if not isinstance(idx, int) or not (1 <= idx <= len(ordered)):
@@ -1337,7 +1433,52 @@ def build_edit_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index
             before_notes_root = _parse(parts[npath])
         before_notes = "".join(t.text or "" for t in before_notes_root.findall(".//a:t", NS)) if before_notes_root is not None else ""
         try:
-            if name == "set_title":
+            if name == "set_claim":
+                text = op.get("text") or op.get("claim") or op.get("value") or ""
+                sp = _find_body_sp(root)
+                if not text or sp is None:
+                    res["detail"] = "empty_claim_or_body_not_found"
+                elif _set_claim_sp(sp, normalize_ws(str(text))):
+                    parts[slide_path] = _xml_bytes(root)
+                    res["status"], res["detail"] = "completed", "claim_updated"
+                else:
+                    res["detail"] = "claim_not_updated"
+            elif name == "delete_bullet":
+                sp = _find_body_sp(root)
+                idx_val = op.get("index", op.get("bullet_index", op.get("number")))
+                try:
+                    idx_val = int(idx_val) if idx_val is not None else None
+                except Exception:
+                    idx_val = None
+                if sp is None:
+                    res["detail"] = "body_not_found"
+                else:
+                    ok, detail, rem = _delete_bullet_sp(sp, idx_val, op.get("text") or op.get("match"))
+                    if ok:
+                        parts[slide_path] = _xml_bytes(root)
+                    res["status"], res["detail"] = ("completed", detail) if ok else ("failed", detail)
+                    res["remaining_bullets"] = rem
+            elif name == "compress_slide":
+                sp = _find_body_sp(root)
+                try:
+                    max_b = int(op.get("max_bullets", op.get("max_items", 2)))
+                except Exception:
+                    max_b = 2
+                try:
+                    max_c = int(op.get("max_chars")) if op.get("max_chars") else None
+                except Exception:
+                    max_c = None
+                if sp is None:
+                    res["detail"] = "body_not_found"
+                else:
+                    removed, truncated, rem = _compress_sp(sp, max_b, max_c)
+                    parts[slide_path] = _xml_bytes(root)
+                    res["status"] = "completed"
+                    res["detail"] = f"removed_{removed}_bullets_remaining_{rem}" + ("_claim_truncated" if truncated else "")
+                    res["removed_bullets"] = removed
+                    res["remaining_bullets"] = rem
+                    res["claim_truncated"] = truncated
+            elif name == "set_title":
                 text = op.get("text") or op.get("value") or op.get("title") or ""
                 sp = _find_title_sp(root)
                 if not text or sp is None:

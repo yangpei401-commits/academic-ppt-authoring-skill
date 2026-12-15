@@ -20,7 +20,18 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from common import ensure_dir, normalize_match, normalize_ws, numeric_tokens, read_json, sha256_file, truncate_text, write_json
+from common import (
+    cjk_ratio,
+    detect_language,
+    ensure_dir,
+    normalize_match,
+    normalize_ws,
+    numeric_tokens,
+    read_json,
+    sha256_file,
+    truncate_text,
+    write_json,
+)
 
 
 def _has_module(name: str) -> bool:
@@ -75,6 +86,47 @@ def _quote_matches_chunk(quote: str, chunk_text: str) -> tuple[bool, str]:
     if qs and qs in ts:
         return True, "alnum_normalized"
     return False, "not_found"
+
+
+def _verify_figure_locator(figure: dict[str, Any] | None, source_index: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(figure, dict):
+        return None
+    locator = str(figure.get("locator") or "")
+    source_id = figure.get("source_id")
+    label = str(figure.get("label") or "")
+    caption = str(figure.get("caption") or "")
+    chunks = source_index.get("chunks", [])
+    if source_id:
+        chunks = [c for c in chunks if c.get("source_id") == source_id]
+    page_m = re.search(r"p\.?\s*(\d+)", locator, re.I)
+    page_chunks = chunks
+    if page_m:
+        page = page_m.group(1)
+        page_chunks = [c for c in chunks if str(c.get("page")) == page]
+    page_text = normalize_match(" ".join(str(c.get("text") or "") for c in page_chunks))
+    checked = bool(page_text)
+    verified = False
+    method = "no_page_text"
+    if page_text:
+        if label and normalize_match(label) in page_text:
+            verified, method = True, "label_in_page_text"
+        elif caption:
+            cap_words = set(re.findall(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", normalize_match(caption)))
+            if cap_words and page_chunks:
+                hits = sum(1 for w in cap_words if w in page_text)
+                if hits >= max(2, int(len(cap_words) * 0.35)):
+                    verified, method = True, "caption_words_in_page_text"
+            if not verified:
+                method = "caption_not_found_on_page"
+        else:
+            method = "no_label_or_caption"
+    return {
+        "checked": checked,
+        "verified": verified,
+        "method": method,
+        "page_text_chunks": len(page_chunks),
+        "note": "page_crop figures are verified against caption/label text on the cited page; raster figures use the same locator text check.",
+    }
 
 
 def verify_evidence(workorder: dict[str, Any], source_index: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -152,6 +204,19 @@ def verify_evidence(workorder: dict[str, Any], source_index: dict[str, Any]) -> 
                 "slide": idx,
                 "severity": "warning",
             })
+        figure_out = None
+        if isinstance(s.get("figure"), dict):
+            figure_out = dict(s["figure"])
+            fig_check = _verify_figure_locator(figure_out, source_index)
+            figure_out["locator_verification"] = fig_check
+            if fig_check and fig_check.get("checked") and not fig_check.get("verified"):
+                issues.append({
+                    "type": "figure_locator_unverified",
+                    "slide": idx,
+                    "locator": figure_out.get("locator"),
+                    "method": fig_check.get("method"),
+                    "severity": "warning",
+                })
         slides_out.append({
             "slide": idx,
             "id": s.get("id") or f"S{idx}",
@@ -159,7 +224,7 @@ def verify_evidence(workorder: dict[str, Any], source_index: dict[str, Any]) -> 
             "title": s.get("title"),
             "claim": s.get("claim") or "",
             "evidence": slide_evidence,
-            "figure": s.get("figure"),
+            "figure": figure_out,
             "evidence_optional": optional,
             "verified_count": verified_count,
             "unverified_count": unverified_count,
@@ -189,35 +254,224 @@ def verify_evidence(workorder: dict[str, Any], source_index: dict[str, Any]) -> 
 
 
 # ---------------------------------------------------------------------------
+# Claim fidelity for agent-authored (paraphrased or translated) claims
+# ---------------------------------------------------------------------------
+
+_DIR_UP_RE = re.compile(
+    r"\b(increase[ds]?|improv(?:e|es|ed|ing|ement)|higher|raise[ds]?|gain(?:s|ed)?|enhance[ds]?|boost(?:s|ed)?|superior|outperform(?:s|ed)?)\b|"
+    r"(提升|提高|改善|增强|增加|升高|优于|超过|增益)",
+    re.I,
+)
+_DIR_DOWN_RE = re.compile(
+    r"\b(decrease[ds]?|reduce[ds]?|lower(?:ed)?|decline[ds]?|drop(?:s|ped)?|loss|worse|inferior|underperform(?:s|ed)?)\b|"
+    r"(降低|减少|下降|减弱|恶化|低于|不如|损失)",
+    re.I,
+)
+_NEG_RE = re.compile(
+    r"\b(no|not|never|without|neither|nor|none|fail(?:s|ed)? to|unable|cannot|can't|doesn't|didn't|isn't|aren't|wasn't|weren't)\b|"
+    r"(不|未|无|没有|并非|尚未|无法|不能|未能|并不)",
+    re.I,
+)
+
+
+def _direction_flags(text: str) -> tuple[bool, bool]:
+    t = text or ""
+    return bool(_DIR_UP_RE.search(t)), bool(_DIR_DOWN_RE.search(t))
+
+
+def _negated(text: str) -> bool:
+    return bool(_NEG_RE.search(text or ""))
+
+
+def verify_claim_grounding(workorder: dict[str, Any]) -> dict[str, Any]:
+    """Check that a paraphrased/translated claim keeps numbers and polarity.
+
+    The evidence quote remains verbatim; this check closes the semantic gap
+    between an agent-authored slide claim and that quote. It deliberately does
+    not require lexical overlap, so translation and audience adaptation remain
+    possible when numbers, direction and negation are preserved.
+    """
+    issues: list[dict[str, Any]] = []
+    checked = 0
+    for idx, s in enumerate(workorder.get("slides") or [], start=1):
+        claim = str(s.get("claim") or "")
+        evidence = [e for e in (s.get("evidence") or []) if isinstance(e, dict)]
+        if not claim.strip() or not evidence:
+            continue
+        quote_text = " ".join(str(e.get("quote") or "") for e in evidence)
+        claim_ev = [e for e in evidence if str(e.get("role") or "claim").lower() == "claim"] or evidence[:1]
+        claim_quote_text = " ".join(str(e.get("quote") or "") for e in claim_ev)
+        loc_text = " ".join(str(e.get("locator") or "") for e in claim_ev)
+        checked += 1
+        claim_nums = set(numeric_tokens(claim))
+        quote_nums = set(numeric_tokens(claim_quote_text + " " + loc_text))
+        missing = sorted(claim_nums - quote_nums)
+        if missing:
+            issues.append({
+                "type": "claim_numeric_not_in_evidence",
+                "slide": idx,
+                "tokens": missing,
+                "severity": "error",
+                "message": "claim contains numbers not present in its evidence quotes/locators",
+            })
+        c_up, c_down = _direction_flags(claim)
+        q_up, q_down = _direction_flags(claim_quote_text)
+        if (c_up and q_down and not c_down and not q_up) or (c_down and q_up and not c_up and not q_down):
+            issues.append({
+                "type": "claim_direction_changed",
+                "slide": idx,
+                "severity": "error",
+                "message": "claim reverses the increase/decrease direction stated in the evidence quote",
+            })
+        c_neg, q_neg = _negated(claim), _negated(claim_quote_text)
+        if c_neg and not q_neg:
+            issues.append({
+                "type": "claim_negation_added",
+                "slide": idx,
+                "severity": "warning",
+                "message": "claim introduces a negation or limitation absent from the evidence quote",
+            })
+        elif q_neg and not c_neg and (c_up or c_down) and (q_up or q_down):
+            issues.append({
+                "type": "claim_negation_dropped",
+                "slide": idx,
+                "severity": "warning",
+                "message": "claim drops a negation/limitation present in the evidence quote",
+            })
+        # Same-language lexical overlap is only a warning, useful for spotting
+        # unrelated claims; translation is exempt from lexical overlap.
+        if detect_language(claim) == detect_language(claim_quote_text):
+            cw = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", normalize_match(claim)))
+            qw = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", normalize_match(claim_quote_text)))
+            if cw and qw:
+                overlap = len(cw & qw) / max(1, min(len(cw), len(qw)))
+                if overlap < 0.12:
+                    issues.append({
+                        "type": "claim_low_lexical_overlap",
+                        "slide": idx,
+                        "overlap": round(overlap, 3),
+                        "severity": "warning",
+                        "message": "same-language claim has very low lexical overlap with its evidence quote",
+                    })
+    return {
+        "checked_slides": checked,
+        "issue_count": len(issues),
+        "issues": issues,
+        "note": "Evidence quotes stay verbatim; claims may be paraphrased/translated if numbers, direction and negation are preserved.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Numeric audit
 # ---------------------------------------------------------------------------
 
-def _allowed_numbers(source_index: dict[str, Any], workorder: dict[str, Any], spec: dict[str, Any]) -> set[str]:
+def _metadata_allowed(spec: dict[str, Any], source_index: dict[str, Any]) -> set[str]:
     allowed: set[str] = set()
-    for c in source_index.get("chunks", []):
-        allowed.update(numeric_tokens(c.get("text", "")))
-    for s in workorder.get("slides") or []:
-        for ev in s.get("evidence") or []:
-            allowed.update(numeric_tokens(ev.get("quote", "")))
-            allowed.update(numeric_tokens(ev.get("locator", "")))
-        if s.get("figure"):
-            allowed.update(numeric_tokens(str(s["figure"].get("locator") or "")))
-            allowed.update(numeric_tokens(str(s["figure"].get("caption") or "")))
-    # Metadata numbers (slide count, audience/time constraints, source names).
     for key in ("title", "audience", "case_id", "footer"):
         allowed.update(numeric_tokens(str(spec.get(key) or "")))
     for d in source_index.get("documents", []):
         allowed.update(numeric_tokens(d.get("name", "")))
+        allowed.update(numeric_tokens(d.get("title_candidate", "")))
     allowed.update({str(i) for i in range(1, 41)})
     return allowed
 
 
-def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
-    allowed = _allowed_numbers(source_index, workorder, spec)
+def _slide_allowed_numbers(slide: dict[str, Any], spec: dict[str, Any], source_index: dict[str, Any]) -> set[str]:
+    """Numbers allowed on one slide: its evidence, locators and metadata only.
+
+    A number that exists only on another page/source is not allowed here.
+    """
+    allowed = _metadata_allowed(spec, source_index)
+    for ev in slide.get("evidence") or []:
+        if isinstance(ev, dict):
+            allowed.update(numeric_tokens(ev.get("quote", "")))
+            allowed.update(numeric_tokens(ev.get("locator", "")))
+    fig = slide.get("figure")
+    if isinstance(fig, dict):
+        allowed.update(numeric_tokens(str(fig.get("locator") or "")))
+        allowed.update(numeric_tokens(str(fig.get("caption") or "")))
+    table = slide.get("table")
+    if isinstance(table, dict):
+        allowed.update(numeric_tokens(str(table.get("locator") or "")))
+        allowed.update(numeric_tokens(str(table.get("caption") or "")))
+    return allowed
+
+
+def _audit_tables(slide: dict[str, Any], idx: int, source_index: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+    table = slide.get("table")
+    if not isinstance(table, dict) or not table.get("rows"):
+        return 0, []
+    rows = table.get("rows") or []
+    source_tables = source_index.get("tables") or []
+    matched = []
+    tid = str(table.get("table_id") or table.get("id") or "")
+    if tid:
+        matched = [t for t in source_tables if str(t.get("id")) == tid or str(t.get("table_id")) == tid]
+    if not matched and table.get("source_id"):
+        matched = [t for t in source_tables if t.get("source_id") == table.get("source_id")]
+    if not matched:
+        matched = source_tables
+    source_cells: set[str] = set()
+    source_text_parts: list[str] = []
+    for t in matched:
+        for r in t.get("rows") or []:
+            for cell in r:
+                s = normalize_match(str(cell))
+                if s:
+                    source_cells.add(s)
+                    source_text_parts.append(s)
+    chunks = [normalize_match(str(c.get("text") or "")) for c in source_index.get("chunks", [])]
+    source_blob = " ".join(source_text_parts + chunks)
     issues: list[dict[str, Any]] = []
     checked = 0
+    for ri, row in enumerate(rows, start=1):
+        for ci, cell in enumerate(row, start=1):
+            val = normalize_match(str(cell))
+            if not val:
+                continue
+            checked += 1
+            exact = val in source_cells
+            contained = val in source_blob
+            if not exact and not contained:
+                issues.append({
+                    "type": "table_cell_not_in_source",
+                    "slide": idx,
+                    "row": ri,
+                    "col": ci,
+                    "cell_excerpt": truncate_text(str(cell), 80)[0],
+                    "severity": "error",
+                })
+            elif not exact and any(ch.isdigit() for ch in str(cell)):
+                # Numbers in table cells must appear in a real source table cell,
+                # not merely as a substring of prose.
+                cell_nums = set(numeric_tokens(str(cell)))
+                source_num_cells = [c for c in source_cells if cell_nums.issubset(set(numeric_tokens(c)))]
+                if cell_nums and not source_num_cells:
+                    issues.append({
+                        "type": "table_numeric_cell_not_in_source_table",
+                        "slide": idx,
+                        "row": ri,
+                        "col": ci,
+                        "cell_excerpt": truncate_text(str(cell), 80)[0],
+                        "severity": "error",
+                    })
+    return checked, issues
+
+
+# Kept for backward compatibility with callers that imported the old helper.
+def _allowed_numbers(source_index: dict[str, Any], workorder: dict[str, Any], spec: dict[str, Any]) -> set[str]:
+    allowed = _metadata_allowed(spec, source_index)
+    for s in workorder.get("slides") or []:
+        allowed.update(_slide_allowed_numbers(s, spec, source_index))
+    return allowed
+
+
+def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    checked = 0
+    table_checked = 0
     for idx, s in enumerate(workorder.get("slides") or [], start=1):
-        # Strict content fields.
+        allowed = _slide_allowed_numbers(s, spec, source_index)
         content_fields: list[tuple[str, str]] = [
             ("title", str(s.get("title") or "")),
             ("claim", str(s.get("claim") or "")),
@@ -236,10 +490,8 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
                         "context": truncate_text(text, 130)[0],
                         "severity": "error",
                     })
-        # Notes: allow slide/page locator numbers and small slide numbers.
         notes = str(s.get("notes") or "")
         notes_allowed = set(allowed)
-        notes_allowed.update({str(i) for i in range(1, 41)})
         for tok in numeric_tokens(notes):
             checked += 1
             if tok not in notes_allowed:
@@ -251,12 +503,193 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
                     "context": truncate_text(notes, 130)[0],
                     "severity": "warning",
                 })
+        t_checked, t_issues = _audit_tables(s, idx, source_index)
+        table_checked += t_checked
+        issues.extend(t_issues)
     return {
         "checked_tokens": checked,
+        "table_cells_checked": table_checked,
         "issue_count": len(issues),
         "issues": issues,
-        "allowed_token_count": len(allowed),
+        "allowed_token_count": sum(len(_slide_allowed_numbers(s, spec, source_index)) for s in workorder.get("slides") or []),
+        "scope": "per_slide_evidence_plus_table_cells",
     }
+
+
+# ---------------------------------------------------------------------------
+# Actual deck vs plan consistency and edit-mode evidence snapshot mapping
+# ---------------------------------------------------------------------------
+
+def _norm_contains(haystack: str, needle: str) -> bool:
+    h, n = normalize_match(haystack), normalize_match(needle)
+    return bool(n) and n in h
+
+
+def verify_deck_consistency(snapshot: dict[str, Any], workorder: dict[str, Any]) -> dict[str, Any]:
+    """Confirm the built PPTX actually contains the planned titles/claims/bullets/notes."""
+    slides = (snapshot or {}).get("slides") or []
+    plans = workorder.get("slides") or []
+    issues: list[dict[str, Any]] = []
+    if not plans:
+        return {"checked": 0, "issues": [], "passed": True, "note": "edit mode or empty slide plan; snapshot diff covers changes"}
+    if len(slides) != len(plans):
+        issues.append({
+            "type": "deck_slide_count_mismatch",
+            "planned": len(plans),
+            "actual": len(slides),
+            "severity": "error",
+        })
+    checked = 0
+    for i, plan in enumerate(plans):
+        if i >= len(slides):
+            issues.append({"type": "deck_slide_missing", "slide": i + 1, "severity": "error"})
+            continue
+        actual = slides[i]
+        actual_text = str(actual.get("text") or "")
+        actual_notes = str(actual.get("notes") or "")
+        for field, value in [("title", plan.get("title")), ("claim", plan.get("claim"))]:
+            if value:
+                checked += 1
+                if not _norm_contains(actual_text, str(value)):
+                    issues.append({
+                        "type": f"deck_{field}_missing",
+                        "slide": i + 1,
+                        "field": field,
+                        "expected_excerpt": truncate_text(str(value), 110)[0],
+                        "severity": "error",
+                    })
+        for bi, b in enumerate(plan.get("bullets") or [], start=1):
+            if b:
+                checked += 1
+                if not _norm_contains(actual_text, str(b)):
+                    issues.append({
+                        "type": "deck_bullet_missing",
+                        "slide": i + 1,
+                        "field": f"bullet_{bi}",
+                        "expected_excerpt": truncate_text(str(b), 110)[0],
+                        "severity": "error",
+                    })
+        if plan.get("notes"):
+            checked += 1
+            if not _norm_contains(actual_notes, str(plan.get("notes"))):
+                issues.append({
+                    "type": "deck_notes_missing",
+                    "slide": i + 1,
+                    "field": "notes",
+                    "severity": "warning",
+                })
+    return {
+        "checked": checked,
+        "issue_count": len(issues),
+        "issues": issues,
+        "passed": not any(i.get("severity") == "error" for i in issues),
+    }
+
+
+def _match_sentence_to_chunk(sentence: str, chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    q = normalize_match(sentence)
+    if len(q) < 12:
+        return None
+    for c in chunks:
+        if q in normalize_match(c.get("text", "")):
+            return c
+    return None
+
+
+def build_edit_content_map(snapshot: dict[str, Any], source_index: dict[str, Any], workorder: dict[str, Any]) -> dict[str, Any]:
+    """Map final edited-deck text back to source chunks where exact matches exist.
+
+    A starting deck may contain unauthored text; unmatched lines are reported as
+    inherited/unverified rather than silently treated as sourced.
+    """
+    from common import sentence_split
+
+    chunks = source_index.get("chunks", [])
+    slides_out: list[dict[str, Any]] = []
+    total_items = 0
+    verified_items = 0
+    unmatched_total = 0
+    for idx, slide in enumerate((snapshot or {}).get("slides") or [], start=1):
+        title = normalize_ws(slide.get("title") or "")
+        lines = [normalize_ws(x) for x in str(slide.get("text") or "").splitlines() if normalize_ws(x)]
+        candidates: list[str] = []
+        for line in lines:
+            if title and normalize_match(line) == normalize_match(title):
+                continue
+            if re.match(r"^(evidence|sources?|来源|证据)\s*[:：]", line, re.I):
+                continue
+            if re.fullmatch(r"\d+\s*/\s*\d+", line):
+                continue
+            if len(normalize_match(line)) < 12:
+                continue
+            candidates.append(line)
+        ev_list: list[dict[str, Any]] = []
+        unmatched: list[str] = []
+        for line in candidates:
+            parts = sentence_split(line) or [line]
+            for part in parts:
+                part = normalize_ws(part)
+                if len(normalize_match(part)) < 12:
+                    continue
+                c = _match_sentence_to_chunk(part, chunks)
+                if c:
+                    total_items += 1
+                    verified_items += 1
+                    ev_list.append({
+                        "source_id": c.get("source_id"),
+                        "locator": c.get("locator"),
+                        "quote": part,
+                        "role": "edit_snapshot_match",
+                        "verified": True,
+                        "verification_method": "exact_normalized_snapshot",
+                        "matched_source_id": c.get("source_id"),
+                        "matched_locator": c.get("locator"),
+                        "locator_corrected": False,
+                    })
+                else:
+                    unmatched.append(part)
+                    unmatched_total += 1
+        slides_out.append({
+            "slide": idx,
+            "id": f"S{idx}",
+            "role": "edited",
+            "title": title,
+            "claim": candidates[0] if candidates else "",
+            "evidence": ev_list,
+            "figure": None,
+            "evidence_optional": True,
+            "verified_count": len(ev_list),
+            "unverified_count": 0,
+            "evidence_status": "verified" if candidates and not unmatched else ("partial" if ev_list else "inherited_unverified"),
+            "unmatched_text": unmatched[:6],
+        })
+    map_doc = {
+        "schema_version": "content-map/v1",
+        "case_id": workorder.get("case_id"),
+        "mode": "edit",
+        "note": "Evidence is matched from the final deck snapshot against source_index; starting-deck text not present in sources is flagged as unmatched.",
+        "slides": slides_out,
+        "summary": {
+            "slides": len(slides_out),
+            "evidence_items": total_items,
+            "verified_items": verified_items,
+            "unverified_items": 0,
+            "unmatched_text_lines": unmatched_total,
+            "issues": 0,
+        },
+    }
+    eligible = [s for s in slides_out if s.get("slide", 0) > 1 and (s.get("claim") or s.get("unmatched_text"))]
+    all_verified = all(bool(s.get("evidence")) for s in eligible) if eligible else True
+    verification = {
+        "evidence_items": total_items,
+        "verified_items": verified_items,
+        "unverified_items": 0,
+        "all_content_slides_verified": all_verified,
+        "edit_unmatched_text_lines": unmatched_total,
+        "issues": [],
+        "mode": "edit_snapshot_mapping",
+    }
+    return map_doc, verification
 
 
 # ---------------------------------------------------------------------------
@@ -439,10 +872,22 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
 # Render / export
 # ---------------------------------------------------------------------------
 
-def _find_renderer() -> tuple[str | None, str | None]:
+def _find_renderer(work_dir: Path | None = None) -> tuple[str | None, str | None]:
     explicit = os.environ.get("OFFICE_RENDERER_BIN")
     if explicit and (Path(explicit).exists() or shutil.which(explicit)):
         return explicit, "env:OFFICE_RENDERER_BIN"
+    if work_dir:
+        try:
+            info = read_json(Path(work_dir) / "resources_detected.json") or {}
+            for cand in info.get("renderer_candidates") or []:
+                c = str(cand)
+                if Path(c).exists():
+                    return c, "environment/resources.yaml"
+                w = shutil.which(c)
+                if w:
+                    return w, "environment/resources.yaml"
+        except Exception:
+            pass
     for name in ("soffice", "libreoffice", "office-renderer", "office_renderer", "office-render", "office_render", "office-renderer-cli", "pptx-renderer", "onlyoffice", "unoconv"):
         p = shutil.which(name)
         if p:
@@ -702,12 +1147,69 @@ def _copy_rendered_images(out_dir: Path, images: list[Path], slide_count: int, p
     return files, pdf_path, len(images), warnings
 
 
+def _blank_preview_warnings(preview_files: list[str]) -> list[str]:
+    warnings: list[str] = []
+    try:
+        from PIL import Image, ImageStat  # type: ignore
+    except Exception:
+        return warnings
+    for i, fp in enumerate(preview_files, start=1):
+        try:
+            with Image.open(fp).convert("L") as im:
+                stat = ImageStat.Stat(im)
+                if stat.var[0] < 1.5:
+                    warnings.append(f"blank_preview_page:{i}")
+        except Exception:
+            continue
+    return warnings
+
+
+def _parse_render_manifest(out: str) -> dict[str, Any]:
+    text = (out or "").strip()
+    if not text:
+        return {}
+    candidates = [text]
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            candidates.append(line)
+    for cand in reversed(candidates):
+        try:
+            import json as _json
+
+            d = _json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            def _find(keys: list[str]) -> Any:
+                for k in keys:
+                    if k in d:
+                        return d[k]
+                for v in d.values():
+                    if isinstance(v, dict):
+                        for k in keys:
+                            if k in v:
+                                return v[k]
+                return None
+            pages = _find(["page_count", "pages", "slide_count", "num_pages"])
+            fonts = _find(["missing_fonts", "missing_font", "font_substitutions", "substituted_fonts", "missing_font_names"])
+            return {
+                "parsed": True,
+                "keys": list(d.keys())[:20],
+                "page_count": pages if isinstance(pages, (int, float, str)) or pages is None else None,
+                "missing_fonts": fonts if isinstance(fonts, list) else ([fonts] if fonts else []),
+            }
+    return {}
+
+
 def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[str], work_dir: str | os.PathLike[str], slide_count: int, preferred_pdf_name: str | None = None) -> dict[str, Any]:
     pptx_path = Path(pptx_path).resolve()
     out_dir = Path(out_dir)
     work_dir = Path(work_dir)
     render_dir = ensure_dir(work_dir / "render").resolve()
-    renderer, renderer_source = _find_renderer()
+    render_budget = float(os.environ.get("PPT_RENDER_BUDGET_SEC", "300"))
+    render_started = time.time()
+    renderer, renderer_source = _find_renderer(work_dir)
     errors: list[str] = []
     warnings: list[str] = []
     pdf_path: Path | None = None
@@ -715,8 +1217,22 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
     preview_kind = "none"
     preview_files: list[str] = []
     preview_method = "none"
+    manifest_summary: dict[str, Any] = {}
     existing_render_files = {p.resolve() for p in render_dir.rglob("*") if p.is_file()}
     rendered_images: list[Path] = []
+
+    def _timeout(default: int = 240) -> int:
+        remaining = render_budget - (time.time() - render_started)
+        return max(8, min(default, int(remaining)))
+
+    def _record_manifest(out: str) -> None:
+        nonlocal manifest_summary
+        parsed = _parse_render_manifest(out)
+        if parsed:
+            manifest_summary = parsed
+            mf = parsed.get("missing_fonts") or []
+            if mf:
+                warnings.append("renderer_manifest_missing_fonts:" + ",".join(str(x) for x in mf[:8]))
 
     def _new_files(suffixes: tuple[str, ...], search_parent: bool = False) -> list[Path]:
         found: list[Path] = []
@@ -738,7 +1254,12 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             else:
                 parts = shlex.split(custom_cmd)
             cmd = [p.format(input=str(pptx_path), outdir=str(render_dir), name=pptx_path.stem) for p in parts]
-            code, _, err = _run(cmd, timeout=240)
+            if time.time() - render_started >= render_budget:
+                errors.append("render_budget_exhausted")
+                code, out, err = 999, "", "render budget exhausted"
+            else:
+                code, out, err = _run(cmd, timeout=_timeout(240))
+                _record_manifest(out)
             if code != 0:
                 errors.append(f"custom_renderer_failed:{err[:200]}")
             new_pdfs = _new_files((".pdf",), search_parent=True)
@@ -774,7 +1295,11 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             attempts.append([renderer, str(pptx_path), str(render_dir)])
             attempts.append([renderer, str(pptx_path), str(render_dir / (pptx_path.stem + ".pdf"))])
         for cmd in attempts:
-            code, out, err = _run(cmd, timeout=240)
+            if time.time() - render_started >= render_budget:
+                errors.append("render_budget_exhausted")
+                break
+            code, out, err = _run(cmd, timeout=_timeout(240))
+            _record_manifest(out)
             if code != 0:
                 errors.append(f"renderer_exit_{code}:{err[:200]}")
                 continue
@@ -796,6 +1321,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             out_dir, rendered_images, slide_count, preferred_pdf_name or (pptx_path.stem + ".pdf")
         )
         warnings.extend(img_warnings)
+        warnings.extend(_blank_preview_warnings(preview_files))
         status = "rendered" if img_count == slide_count else "rendered_with_warnings"
         return {
             "render_status": status,
@@ -807,6 +1333,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             "preview_files": preview_files,
             "preview_kind": "office_render_images_pdf_assembled" if img_pdf else "office_render_images",
             "preview_method": "office_renderer_images",
+            "renderer_manifest": manifest_summary,
             "errors": errors,
             "warnings": warnings,
         }
@@ -815,6 +1342,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
         page_count, count_method = _pdf_page_count(pdf_path)
         preview_files, preview_method, png_errors = _pdf_to_png(pdf_path, out_dir, work_dir, slide_count)
         errors.extend(png_errors)
+        warnings.extend(_blank_preview_warnings(preview_files))
         if page_count is not None and page_count != slide_count:
             warnings.append(f"rendered_page_count_mismatch:{page_count}_vs_{slide_count}")
         if preview_files:
@@ -833,6 +1361,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             "preview_files": preview_files,
             "preview_kind": preview_kind,
             "preview_method": preview_method,
+            "renderer_manifest": manifest_summary,
             "errors": errors,
             "warnings": warnings,
         }
@@ -852,6 +1381,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
         "preview_files": preview_files,
         "preview_kind": preview_kind,
         "preview_method": "pillow_layout_proxy" if preview_files else "none",
+        "renderer_manifest": manifest_summary,
         "errors": errors,
         "warnings": warnings,
     }
