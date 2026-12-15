@@ -1,0 +1,18 @@
+# Required for the primary builder/editor path.
+python-pptx>=1.0.0
+
+# Installed with python-pptx in normal environments; listed for clarity.
+lxml>=4.9
+Pillow>=9.0
+
+# Optional extraction/render helpers. The pipeline detects each one at runtime
+# and degrades honestly when it is absent.
+pypdf>=4.0
+PyMuPDF>=1.24
+python-docx>=1.0
+openpyxl>=3.1
+
+# A real PDF render also needs LibreOffice (`soffice`/`libreoffice`) or a
+# command exposed as `office-renderer`, `OFFICE_RENDERER_BIN`, or
+# `OFFICE_RENDERER_CMD`. Without it the Skill writes clearly labelled Pillow
+# layout-proxy previews and reports `render_status=proxy_only`.
