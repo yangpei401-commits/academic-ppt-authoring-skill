@@ -9,7 +9,7 @@ python scripts/prepare_authoring_packet.py \
   --input /input --work /app/work
 ```
 
-Read `/app/work/authoring_packet.json`:
+Read `/app/work/authoring_packet.json` and check `packet_stats` / `packet_truncated`: for long papers the packet command caps total chunk characters (default 30000) and lists `omitted_sections`; use `source_index.json` for evidence in omitted sections instead of inventing text.
 
 - `task`: slide count, audience, language, constraints, output contract keys;
 - `documents`: extracted source files and title candidates;
@@ -64,6 +64,8 @@ For edit mode, prefer explicit ops over guessing:
 - `set_title` / `set_subtitle` / `set_notes` / `replace_text` for framing.
 
 Whole-deck audience/language rewriting is best done by authoring a fresh generate workorder from the same source packet when the task allows regenerating, or by per-slide `set_claim`/`set_bullets`/`set_notes` ops when the starting deck structure must be preserved. Record the evidence quote for each changed claim so the fidelity check has something to verify.
+
+For edit-mode semantic rewrites, prefer an `edited_claims` list in the workorder: each entry names the target `slide`, new `claim`/`bullets`/`notes`, and verbatim `evidence`. The pipeline generates and executes the corresponding ops, then checks evidence, claim fidelity, numeric audit and actual-deck consistency against the final PPTX. `validate_workorder.py` checks the same entries before building.
 
 ## Example: paraphrase that passes
 

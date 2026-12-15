@@ -1,0 +1,25 @@
+{
+  "schema_version": "slide-workorder/v1",
+  "case_id": "synthetic-edit-claims-example",
+  "mode": "edit",
+  "language": "en",
+  "notes": "Illustrative edited_claims entry only. Replace source_id/locator/quote with an exact sentence from your own source_index.json.",
+  "edited_claims": [
+    {
+      "slide": 4,
+      "role": "result",
+      "claim": "Structured condition: primary endpoint +18.5% vs +7.2% in control.",
+      "bullets": ["The difference was 11.3 percentage points in this synthetic demonstration."],
+      "evidence": [
+        {
+          "source_id": "source_note",
+          "locator": "¶4 §Results",
+          "quote": "The structured condition improved the primary endpoint by 18.5%, whereas the control condition improved by 7.2%.",
+          "role": "claim"
+        }
+      ],
+      "notes": "Edited slide claim verified against the source quote."
+    }
+  ],
+  "ops": []
+}

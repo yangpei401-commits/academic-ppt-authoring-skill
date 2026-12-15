@@ -31,11 +31,13 @@ from source_extract import extract_all
 from planner import auto_plan, normalize_ops, parse_edit_ops
 from verify_export import (
     build_edit_content_map,
+    edited_claim_slides,
     numeric_audit,
     render_deck,
     structural_checks,
     verify_claim_grounding,
     verify_deck_consistency,
+    verify_edited_claim_consistency,
     verify_evidence,
 )
 from result_io import build_result, write_result
@@ -81,6 +83,44 @@ def _copy_json(src: Any, dst: Path) -> str | None:
     except Exception:
         pass
     return None
+
+
+def _ops_from_edited_claims(workorder: dict[str, Any]) -> None:
+    """Translate explicit edited_claims entries into part-level edit ops."""
+    claims = workorder.get("edited_claims") or []
+    if not isinstance(claims, list):
+        workorder["edited_claims"] = []
+        return
+    ops = workorder.get("ops") or []
+    existing = {(o.get("op"), o.get("slide")) for o in ops if isinstance(o, dict)}
+    for item in claims:
+        if not isinstance(item, dict):
+            continue
+        try:
+            slide_no = int(item.get("slide") or 0)
+        except Exception:
+            continue
+        if slide_no < 1:
+            continue
+        bullets = item.get("bullets")
+        if isinstance(bullets, list) and ("set_bullets", slide_no) not in existing:
+            payload = [str(b) for b in bullets if str(b).strip()]
+            # Preserve the claim as the first paragraph so the following
+            # set_claim op can restore its formatting without losing bullets.
+            if item.get("claim"):
+                payload = [str(item.get("claim"))] + payload
+            ops.append({"op": "set_bullets", "slide": slide_no, "bullets": payload, "reason": "edited_claims bullets"})
+            existing.add(("set_bullets", slide_no))
+        if item.get("claim") and ("set_claim", slide_no) not in existing:
+            ops.append({"op": "set_claim", "slide": slide_no, "text": str(item.get("claim")), "reason": "edited_claims claim"})
+            existing.add(("set_claim", slide_no))
+        if item.get("title") and ("set_title", slide_no) not in existing:
+            ops.append({"op": "set_title", "slide": slide_no, "text": str(item.get("title")), "reason": "edited_claims title"})
+            existing.add(("set_title", slide_no))
+        if item.get("notes") and ("set_notes", slide_no) not in existing:
+            ops.append({"op": "set_notes", "slide": slide_no, "text": str(item.get("notes")), "reason": "edited_claims notes"})
+            existing.add(("set_notes", slide_no))
+    workorder["ops"] = normalize_ops(ops)
 
 
 def _prepare_workorder(spec: dict[str, Any], work_dir: Path, workorder_path: str | None) -> tuple[dict[str, Any], str]:
@@ -293,6 +333,8 @@ def run(args: argparse.Namespace) -> int:
         ops, unparsed = parse_edit_ops(spec.get("task_text", ""))
         workorder["ops"] = normalize_ops(spec.get("case_ops", [])) + ops
         workorder["ops_unparsed"] = unparsed
+    if workorder.get("mode") == "edit" and workorder.get("edited_claims"):
+        _ops_from_edited_claims(workorder)
     write_json(work_dir / "slide-workorder.json", workorder)
     write_json(output_dir / "plan.json", workorder)
     _log(log_path, f"STEP workorder ok source={wo_source} slides={len(workorder.get('slides') or [])} ops={len(workorder.get('ops') or [])} unparsed={len(workorder.get('ops_unparsed') or [])}")
@@ -416,6 +458,55 @@ def run(args: argparse.Namespace) -> int:
         deck_consistency = {"checked": 0, "issue_count": 1, "passed": False, "issues": [{"type": "deck_consistency_exception", "message": str(exc), "severity": "error"}]}
         write_json(output_dir / "deck_consistency.json", deck_consistency)
         _log(log_path, f"STEP deck_consistency ERROR {exc}")
+    # Edit-mode semantic rewrites: verify edited claims against verbatim evidence.
+    if spec.get("mode") == "edit" and (workorder.get("edited_claims") or []):
+        try:
+            claim_slides = edited_claim_slides(workorder)
+            claim_workorder = {
+                "case_id": spec.get("case_id"),
+                "mode": "edit",
+                "slides": claim_slides,
+            }
+            ev2, ver2 = verify_evidence(claim_workorder, source_index)
+            cf2 = verify_claim_grounding(claim_workorder)
+            num2 = numeric_audit(claim_workorder, source_index, spec)
+            cons2 = verify_edited_claim_consistency(final_snapshot, workorder)
+            # Merge evidence summaries and issues into the main verification map.
+            evidence_map["edited_claims"] = ev2.get("slides") or []
+            esum = evidence_map.setdefault("summary", {})
+            for key in ("evidence_items", "verified_items", "unverified_items"):
+                esum[key] = int(esum.get(key) or 0) + int((ev2.get("summary") or {}).get(key) or 0)
+            esum["issues"] = int(esum.get("issues") or 0) + int((ev2.get("summary") or {}).get("issues") or 0)
+            for key in ("evidence_items", "verified_items", "unverified_items"):
+                verification[key] = int(verification.get(key) or 0) + int(ver2.get(key) or 0)
+            verification.setdefault("issues", []).extend(ver2.get("issues") or [])
+            verification["edited_claims_evidence"] = {
+                "evidence_items": ver2.get("evidence_items", 0),
+                "verified_items": ver2.get("verified_items", 0),
+                "unverified_items": ver2.get("unverified_items", 0),
+            }
+            merged_cf = verification.get("claim_fidelity") or {}
+            merged_cf.setdefault("issues", []).extend(cf2.get("issues") or [])
+            merged_cf["checked_slides"] = int(merged_cf.get("checked_slides") or 0) + int(cf2.get("checked_slides") or 0)
+            merged_cf["issue_count"] = len(merged_cf.get("issues") or [])
+            merged_cf["edited_claim_checked_slides"] = cf2.get("checked_slides", 0)
+            verification["claim_fidelity"] = merged_cf
+            verification.setdefault("issues", []).extend(cf2.get("issues") or [])
+            numeric.setdefault("issues", []).extend(num2.get("issues") or [])
+            numeric["checked_tokens"] = int(numeric.get("checked_tokens") or 0) + int(num2.get("checked_tokens") or 0)
+            numeric["issue_count"] = len(numeric.get("issues") or [])
+            numeric["edited_claim_tokens_checked"] = num2.get("checked_tokens", 0)
+            deck_consistency.setdefault("issues", []).extend(cons2.get("issues") or [])
+            deck_consistency["issue_count"] = len(deck_consistency.get("issues") or [])
+            deck_consistency["passed"] = not any(i.get("severity") == "error" for i in deck_consistency.get("issues") or [])
+            deck_consistency["edited_claims"] = cons2
+            write_json(output_dir / "content_map.json", evidence_map)
+            write_json(output_dir / "numeric_audit.json", numeric)
+            write_json(output_dir / "deck_consistency.json", deck_consistency)
+            _log(log_path, f"STEP edited_claims checked={len(claim_slides)} evidence={ver2.get('verified_items')}/{ver2.get('evidence_items')} claim_issues={cf2.get('issue_count')} numeric_issues={num2.get('issue_count')} deck_ok={cons2.get('passed')}")
+        except Exception as exc:
+            verification.setdefault("issues", []).append({"type": "edited_claims_verify_exception", "message": str(exc), "severity": "error"})
+            _log(log_path, f"STEP edited_claims ERROR {exc}")
     stage_times["diff"] = round(time.time() - t0, 2)
 
     # 7) Render / export.

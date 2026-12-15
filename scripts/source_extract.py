@@ -22,6 +22,19 @@ from typing import Any
 from common import ensure_dir, normalize_ws, read_json, read_text, sentence_split, sha256_bytes, sha256_file, write_json
 
 CAPTION_RE = re.compile(r"^\s*((?:Fig(?:ure)?\.?)|(?:Table))\s*([0-9]+[A-Za-z]?)\b[.:]?\s*(.*)", re.I)
+CAPTION_SEARCH_RE = re.compile(r"(?:^|\s)((?:Fig(?:ure)?\.?)|(?:Table))\s*([0-9]+[A-Za-z]?)\b[.:]?\s*(.*)", re.I)
+
+
+def _caption_text(text: str) -> str:
+    s = normalize_ws(text or "")
+    if not s:
+        return ""
+    if CAPTION_RE.match(s):
+        return s
+    m = CAPTION_SEARCH_RE.search(s)
+    if m:
+        return s[m.start(1):]
+    return ""
 HEADING_RE = re.compile(
     r"^(?:\d+(?:\.\d+)*[.)]?\s+)?(?:Abstract|Introduction|Background|Related Work|Methods?|Materials and Methods|"
     r"Experimental|Results?|Discussion|Conclusions?|Limitations?|Future Work|References|Acknowledg(?:e)?ments?|"
@@ -119,7 +132,9 @@ def _pdf_pages(path: Path, work_dir: Path) -> tuple[list[str], str, list[str]]:
     # 2) pdftotext default reading order (not -layout, which can merge two columns).
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
-        tmp = Path(tempfile.mkstemp(prefix="src-", suffix=".txt", dir=str(work_dir))[1])
+        fd, tmp_name = tempfile.mkstemp(prefix="src-", suffix=".txt", dir=str(work_dir))
+        os.close(fd)
+        tmp = Path(tmp_name)
         code, _, err = _run([pdftotext, str(path), str(tmp)], timeout=120)
         if code == 0 and tmp.exists():
             text = tmp.read_text(encoding="utf-8", errors="ignore")
@@ -368,6 +383,150 @@ def _extract_docx(path: Path, source_id: str) -> tuple[list[dict[str, Any]], lis
     return chunks, tables, {"kind": "docx", "pages": None, "extraction_method": "none", "warnings": warnings + ["docx_extraction_failed"]}
 
 
+def _extract_docx_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Extract real embedded DOCX images and associate nearby Figure/Table captions."""
+    figures: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        from PIL import Image  # type: ignore
+
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            if "word/document.xml" not in names:
+                return figures, ["docx_image_no_document_xml"]
+            rels: dict[str, str] = {}
+            if "word/_rels/document.xml.rels" in names:
+                rel_root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
+                for rel in rel_root.iter():
+                    if not str(rel.tag).endswith("Relationship"):
+                        continue
+                    rid = rel.get("Id")
+                    target = rel.get("Target") or ""
+                    if rid and target:
+                        rels[rid] = target.lstrip("/")
+            doc_root = ET.fromstring(zf.read("word/document.xml"))
+            ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+            paragraphs: list[dict[str, Any]] = []
+            for pi, p in enumerate(doc_root.iter(ns_w + "p"), start=1):
+                text = normalize_ws("".join((t.text or "") for t in p.iter(ns_w + "t")))
+                rids: list[str] = []
+                for blip in p.iter():
+                    if not str(blip.tag).endswith("}blip"):
+                        continue
+                    rid = blip.get(ns_r + "embed") or blip.get("embed") or ""
+                    if rid:
+                        rids.append(rid)
+                paragraphs.append({"index": pi, "text": text, "rids": rids})
+
+            used_rids: set[str] = set()
+            for pi, para in enumerate(paragraphs):
+                if not para["rids"]:
+                    continue
+                caption = ""
+                for j in range(pi + 1, min(len(paragraphs), pi + 4)):
+                    if CAPTION_RE.match(paragraphs[j]["text"]):
+                        caption = paragraphs[j]["text"]
+                        break
+                if not caption:
+                    for j in range(pi - 1, max(-1, pi - 4), -1):
+                        if CAPTION_RE.match(paragraphs[j]["text"]):
+                            caption = paragraphs[j]["text"]
+                            break
+                cm = CAPTION_RE.match(caption) if caption else None
+                label = ""
+                if cm:
+                    label = f"{cm.group(1).replace('Figure', 'Fig.').rstrip('.')} {cm.group(2)}"
+                for rid in para["rids"]:
+                    if rid in used_rids:
+                        continue
+                    used_rids.add(rid)
+                    target = rels.get(rid) or ""
+                    if not target:
+                        continue
+                    member = target if target.startswith("word/") else "word/" + target
+                    if member not in names:
+                        candidate = [n for n in names if n.startswith("word/media/") and n.endswith(Path(target).name)]
+                        if not candidate:
+                            continue
+                        member = candidate[0]
+                    ext = Path(member).suffix.lower().lstrip(".")
+                    if ext not in {"png", "jpg", "jpeg"}:
+                        warnings.append(f"docx_image_unsupported:{ext}:{Path(member).name}")
+                        continue
+                    data = zf.read(member)
+                    try:
+                        with Image.open(io.BytesIO(data)) as im:
+                            w, h = im.size
+                            if w < 120 or h < 90:
+                                continue
+                            if ext not in {"png", "jpg", "jpeg"}:
+                                buf = io.BytesIO()
+                                im.convert("RGB").save(buf, format="PNG")
+                                data = buf.getvalue()
+                                ext = "png"
+                    except Exception:
+                        continue
+                    digest = sha256_bytes(data)
+                    out_path = figure_dir / f"{source_id}_p{para['index']}_{rid}.{ext}"
+                    out_path.write_bytes(data)
+                    figures.append({
+                        "id": f"fig-{len(figures) + 1:03d}",
+                        "path": str(out_path),
+                        "source_id": source_id,
+                        "source_path": str(path),
+                        "locator": f"¶{para['index']} image" + (f" ({label})" if label else ""),
+                        "label": label,
+                        "caption": caption[:500],
+                        "confidence": "high" if label else "medium",
+                        "width": w,
+                        "height": h,
+                        "sha256": digest,
+                        "insertable": True,
+                        "kind": "docx_image",
+                        "extraction": "docx_media",
+                    })
+            # If the document has images not referenced by a blip we can still
+            # expose them without a locator rather than silently dropping them.
+            if not figures:
+                for member in sorted(n for n in names if n.startswith("word/media/")):
+                    ext = Path(member).suffix.lower().lstrip(".")
+                    if ext not in {"png", "jpg", "jpeg"}:
+                        warnings.append(f"docx_image_unsupported:{ext}:{Path(member).name}")
+                        continue
+                    data = zf.read(member)
+                    try:
+                        with Image.open(io.BytesIO(data)) as im:
+                            w, h = im.size
+                            if w < 120 or h < 90:
+                                continue
+                    except Exception:
+                        continue
+                    out_path = figure_dir / f"{source_id}_{Path(member).stem}.{ext}"
+                    out_path.write_bytes(data)
+                    figures.append({
+                        "id": f"fig-{len(figures) + 1:03d}",
+                        "path": str(out_path),
+                        "source_id": source_id,
+                        "source_path": str(path),
+                        "locator": f"embedded image {Path(member).name}",
+                        "label": "",
+                        "caption": "",
+                        "confidence": "medium",
+                        "width": w,
+                        "height": h,
+                        "sha256": sha256_bytes(data),
+                        "insertable": True,
+                        "kind": "docx_image",
+                        "extraction": "docx_media",
+                    })
+    except Exception as exc:
+        warnings.append(f"docx_image_extraction_failed:{exc}")
+    return figures, warnings
+
+
 def _extract_textdoc(path: Path, source_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     text = _clean_text(read_text(path))
     chunks: list[dict[str, Any]] = []
@@ -464,27 +623,199 @@ def _extract_csv(path: Path, source_id: str) -> tuple[list[dict[str, Any]], list
     return chunks, tables, {"kind": "table", "pages": None, "extraction_method": "csv", "warnings": [], "title_candidate": path.stem}
 
 
+def _col_index_from_ref(ref: str) -> int:
+    letters = re.match(r"([A-Za-z]+)", ref or "")
+    if not letters:
+        return 0
+    n = 0
+    for ch in letters.group(1).upper():
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, n - 1)
+
+
+def _xlsx_rows_from_xml(zf: Any, sheet_member: str, shared: list[str]) -> list[list[str]]:
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(zf.read(sheet_member))
+    grid: dict[int, dict[int, str]] = {}
+    max_col = 0
+    for row_el in root.iter():
+        if not str(row_el.tag).endswith("}row"):
+            continue
+        try:
+            row_idx = int(row_el.get("r") or (len(grid) + 1))
+        except Exception:
+            row_idx = len(grid) + 1
+        cells: dict[int, str] = {}
+        for c in row_el:
+            if not str(c.tag).endswith("}c"):
+                continue
+            ref = c.get("r") or ""
+            col = _col_index_from_ref(ref)
+            typ = c.get("t") or ""
+            val = ""
+            if typ == "inlineStr":
+                val = "".join((t.text or "") for t in c.iter() if str(t.tag).endswith("}t"))
+            else:
+                v = None
+                for child in c:
+                    if str(child.tag).endswith("}v"):
+                        v = child
+                        break
+                raw = v.text if v is not None and v.text is not None else ""
+                if typ == "s":
+                    try:
+                        val = shared[int(raw)]
+                    except Exception:
+                        val = ""
+                elif typ == "b":
+                    val = "TRUE" if raw.strip() in {"1", "true", "TRUE"} else "FALSE"
+                else:
+                    val = raw
+            val = normalize_ws(val)
+            if val:
+                cells[col] = val
+                max_col = max(max_col, col + 1)
+        if cells:
+            grid[row_idx] = cells
+    # Fill merged regions from the top-left value, including multi-row headers.
+    for mc in root.iter():
+        if not str(mc.tag).endswith("}mergeCell"):
+            continue
+        ref = mc.get("ref") or ""
+        if ":" not in ref:
+            continue
+        a, b = ref.split(":", 1)
+        m1 = re.match(r"([A-Za-z]+)(\d+)", a)
+        m2 = re.match(r"([A-Za-z]+)(\d+)", b)
+        if not m1 or not m2:
+            continue
+        c1, r1 = _col_index_from_ref(a), int(m1.group(2))
+        c2, r2 = _col_index_from_ref(b), int(m2.group(2))
+        val = (grid.get(r1) or {}).get(c1, "")
+        if not val:
+            continue
+        for rr in range(r1, r2 + 1):
+            row = grid.setdefault(rr, {})
+            for cc in range(c1, c2 + 1):
+                row.setdefault(cc, val)
+    if not grid:
+        return []
+    max_row = max(grid)
+    rows: list[list[str]] = []
+    for rr in range(1, max_row + 1):
+        if rr not in grid:
+            continue
+        cells = grid[rr]
+        rows.append([normalize_ws(str(cells.get(cc, ""))) for cc in range(max_col)])
+    return [r for r in rows if any(r)]
+
+
+def _xlsx_rows_xml(path: Path) -> tuple[list[tuple[str, list[list[str]]]], list[str]]:
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    warnings: list[str] = []
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        if "xl/workbook.xml" not in names:
+            raise RuntimeError("xlsx_workbook_missing")
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root:
+                if not str(si.tag).endswith("}si"):
+                    continue
+                shared.append("".join((t.text or "") for t in si.iter() if str(t.tag).endswith("}t")))
+        rels: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rel_root.iter():
+                if str(rel.tag).endswith("Relationship"):
+                    rid = rel.get("Id")
+                    target = rel.get("Target") or ""
+                    if rid and target:
+                        rels[rid] = target.lstrip("/")
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheets: list[tuple[str, str]] = []
+        ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+        for sh in wb_root.iter():
+            if not str(sh.tag).endswith("}sheet"):
+                continue
+            name = sh.get("name") or f"Sheet{len(sheets) + 1}"
+            rid = sh.get(ns_r + "id") or sh.get("id") or ""
+            target = rels.get(rid, "")
+            if not target:
+                continue
+            member = target if target.startswith("xl/") else "xl/" + target
+            if member in names:
+                sheets.append((name, member))
+        if not sheets:
+            sheets = [(f"Sheet{i + 1}", n) for i, n in enumerate(sorted(n for n in names if n.startswith("xl/worksheets/") and n.endswith(".xml")))]
+        rows_all: list[tuple[str, list[list[str]]]] = []
+        for name, member in sheets:
+            try:
+                rows = _xlsx_rows_from_xml(zf, member, shared)
+            except Exception as exc:
+                warnings.append(f"xlsx_sheet_failed:{name}:{exc}")
+                continue
+            if rows:
+                rows_all.append((name, rows))
+        if len(rows_all) > 1:
+            warnings.append(f"xlsx_multiple_sheets:{len(rows_all)}")
+    return rows_all, warnings
+
+
 def _extract_xlsx(path: Path, source_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     tables: list[dict[str, Any]] = []
     rows_all: list[tuple[str, list[list[str]]]] = []
     warnings: list[str] = []
+    method = "openpyxl"
     try:
         if _has_module("openpyxl"):
             import openpyxl  # type: ignore
 
-            wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+            wb = openpyxl.load_workbook(str(path), data_only=True, read_only=False)
             for ws in wb.worksheets:
                 rows = [[normalize_ws("" if c is None else str(c)) for c in row] for row in ws.iter_rows(values_only=True)]
+                merged_filled = 0
+                merged_ranges = getattr(getattr(ws, "merged_cells", None), "ranges", [])
+                for rng in merged_ranges:
+                    try:
+                        if rng.min_row - 1 >= len(rows) or rng.min_col - 1 >= len(rows[rng.min_row - 1]):
+                            continue
+                        val = rows[rng.min_row - 1][rng.min_col - 1]
+                        for rr in range(rng.min_row, rng.max_row + 1):
+                            if rr - 1 >= len(rows):
+                                break
+                            while len(rows[rr - 1]) < rng.max_col:
+                                rows[rr - 1].append("")
+                            for cc in range(rng.min_col, rng.max_col + 1):
+                                rows[rr - 1][cc - 1] = val
+                                merged_filled += 1
+                    except Exception:
+                        continue
+                if merged_filled:
+                    warnings.append("xlsx_merged_cells_filled")
                 rows = [r for r in rows if any(r)]
                 if rows:
                     rows_all.append((ws.title, rows))
             wb.close()
+            if len(rows_all) > 1:
+                warnings.append(f"xlsx_multiple_sheets:{len(rows_all)}")
         else:
             raise RuntimeError("openpyxl_not_installed")
     except Exception as exc:
-        warnings.append(f"xlsx_extraction_failed:{exc}")
-        return chunks, tables, {"kind": "table", "pages": None, "extraction_method": "none", "warnings": warnings}
+        warnings.append(f"openpyxl_unavailable_or_failed:{exc}")
+        try:
+            rows_all, xml_warnings = _xlsx_rows_xml(path)
+            warnings.extend(xml_warnings)
+            method = "xlsx_xml_fallback"
+            warnings.append("xlsx_xml_fallback")
+        except Exception as exc2:
+            warnings.append(f"xlsx_xml_failed:{exc2}")
+            return chunks, tables, {"kind": "table", "pages": None, "extraction_method": "none", "warnings": warnings}
 
     for si, (sheet, rows) in enumerate(rows_all, start=1):
         header = rows[0]
@@ -507,7 +838,9 @@ def _extract_xlsx(path: Path, source_id: str) -> tuple[list[dict[str, Any]], lis
                 "text": text,
                 "hash": sha256_bytes(text.encode("utf-8")),
             })
-    return chunks, tables, {"kind": "table", "pages": None, "extraction_method": "openpyxl", "warnings": warnings, "title_candidate": path.stem}
+    if not rows_all:
+        warnings.append("empty_table")
+    return chunks, tables, {"kind": "table", "pages": None, "extraction_method": method if rows_all else "none", "warnings": warnings, "title_candidate": path.stem}
 
 
 def _extract_json_data(path: Path, source_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
@@ -548,6 +881,165 @@ def _image_info(path: Path) -> tuple[int | None, int | None]:
         return None, None
 
 
+def _pdf_bbox_caption_pages(path: Path, work_dir: Path, warnings: list[str]) -> list[tuple[float, float, list[tuple[float, float, float, float, str]]]]:
+    """Read caption blocks with Poppler's bbox XML (no PyMuPDF needed)."""
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        return []
+    fd, tmp_name = tempfile.mkstemp(prefix="bbox-", suffix=".html", dir=str(work_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        # Use relative arguments with cwd=work_dir so Poppler does not have to
+        # handle non-ASCII absolute paths on Windows.
+        try:
+            rel_in = os.path.relpath(str(path), str(work_dir))
+        except Exception:
+            rel_in = str(path)
+        code, _, err = _run([pdftotext, "-bbox-layout", rel_in, tmp.name], timeout=120, cwd=str(work_dir))
+        if code != 0 or not tmp.exists():
+            warnings.append(f"pdf_bbox_failed:{err[:160]}")
+            return []
+        import xml.etree.ElementTree as ET
+
+        root = ET.parse(str(tmp)).getroot()
+        pages_out: list[tuple[float, float, list[tuple[float, float, float, float, str]]]] = []
+        for page in root.iter():
+            if not str(page.tag).endswith("}page"):
+                continue
+            try:
+                pw = float(page.get("width") or 0)
+                ph = float(page.get("height") or 0)
+            except Exception:
+                pw = ph = 0.0
+            blocks: list[tuple[float, float, float, float, str]] = []
+            for block in page.iter():
+                if not str(block.tag).endswith("}block"):
+                    continue
+                words = [(w.text or "") for w in block.iter() if str(w.tag).endswith("}word")]
+                text = _caption_text(" ".join(words))
+                if not text:
+                    continue
+                try:
+                    x0 = float(block.get("xMin") or 0)
+                    y0 = float(block.get("yMin") or 0)
+                    x1 = float(block.get("xMax") or 0)
+                    y1 = float(block.get("yMax") or 0)
+                except Exception:
+                    continue
+                if x1 > x0 and y1 > y0:
+                    blocks.append((x0, y0, x1, y1, text))
+            pages_out.append((pw, ph, blocks))
+        return pages_out
+    except Exception as exc:
+        warnings.append(f"pdf_bbox_parse_failed:{exc}")
+        return []
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _extract_poppler_page_crops(path: Path, source_id: str, figure_dir: Path, work_dir: Path, warnings: list[str]) -> list[dict[str, Any]]:
+    """Extract labelled real page crops when PyMuPDF is unavailable.
+
+    Poppler is often present in minimal containers. The crop is a real raster
+    of the source PDF page around a detected Figure/Table caption; metadata
+    records the extraction method and crop box so it is not mistaken for a
+    redrawn figure.
+    """
+    pages = _pdf_bbox_caption_pages(path, work_dir, warnings)
+    if not pages:
+        return []
+    pdftoppm = shutil.which("pdftoppm")
+    if not pdftoppm:
+        warnings.append("pdftoppm_not_found_for_page_crop")
+        return []
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        warnings.append("pillow_not_found_for_page_crop")
+        return []
+    figures: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    max_per_page = int(os.environ.get("PPT_PAGE_CROP_MAX_PER_PAGE", "3") or "3")
+    for pno, (pw, ph, blocks) in enumerate(pages, start=1):
+        if not blocks:
+            continue
+        prefix = figure_dir / f"{source_id}_full_p{pno}"
+        try:
+            try:
+                rel_in = os.path.relpath(str(path), str(work_dir))
+                rel_prefix = os.path.relpath(str(prefix), str(work_dir))
+            except Exception:
+                rel_in = str(path)
+                rel_prefix = str(prefix)
+            code, _, err = _run([pdftoppm, "-f", str(pno), "-l", str(pno), "-png", "-r", "150", rel_in, rel_prefix], timeout=120, cwd=str(work_dir))
+            candidates = sorted(figure_dir.glob(f"{prefix.name}*.png"))
+            if code != 0 or not candidates:
+                warnings.append(f"poppler_page_render_failed:p{pno}:{err[:120]}")
+                continue
+            full_path = candidates[0]
+            with Image.open(full_path) as im:
+                im = im.convert("RGB")
+                sx = im.width / max(1.0, pw)
+                sy = im.height / max(1.0, ph)
+                for ci, (cx0, cy0, cx1, cy1, ctext) in enumerate(blocks[:max_per_page], start=1):
+                    cm = CAPTION_RE.match(ctext)
+                    label = ""
+                    if cm:
+                        label = f"{cm.group(1).replace('Figure', 'Fig.').rstrip('.')} {cm.group(2)}"
+                    margin = pw * 0.05
+                    left = max(0.0, min(cx0, margin))
+                    right = max(left + 1.0, pw - margin)
+                    top = max(0.0, cy0 - ph * 0.46)
+                    bottom = min(ph, cy1 + ph * 0.10)
+                    if bottom - top < 90:
+                        top = max(0.0, bottom - ph * 0.35)
+                    box = (int(left * sx), int(top * sy), int(right * sx), int(bottom * sy))
+                    crop = im.crop(box)
+                    if crop.width < 80 or crop.height < 60:
+                        continue
+                    out_path = figure_dir / f"{source_id}_p{pno}_crop{ci}.png"
+                    crop.save(out_path, format="PNG")
+                    data = out_path.read_bytes()
+                    digest = sha256_bytes(data)
+                    if digest in seen_hashes:
+                        try:
+                            out_path.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    seen_hashes.add(digest)
+                    figures.append({
+                        "id": f"fig-{len(figures) + 1:03d}",
+                        "path": str(out_path),
+                        "source_id": source_id,
+                        "source_path": str(path),
+                        "locator": f"p.{pno} page crop" + (f" ({label})" if label else ""),
+                        "label": label,
+                        "caption": ctext[:500],
+                        "confidence": "medium" if label else "low",
+                        "width": crop.width,
+                        "height": crop.height,
+                        "sha256": digest,
+                        "insertable": True,
+                        "kind": "page_crop",
+                        "content_kind": "table" if ctext.lower().lstrip().startswith("table") else "figure",
+                        "extraction": "pdftoppm_page_crop",
+                        "crop_box": [round(left, 1), round(top, 1), round(right, 1), round(bottom, 1)],
+                    })
+            for candidate in candidates:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+        except Exception as exc:
+            warnings.append(f"poppler_page_crop_failed:p{pno}:{exc}")
+    return figures
+
+
 def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     figures: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -565,9 +1057,8 @@ def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[
                 for b in blocks:
                     if len(b) >= 7 and b[6] != 0:
                         continue
-                    text = normalize_ws(str(b[4]) if len(b) > 4 else "")
-                    m = CAPTION_RE.match(text)
-                    if m:
+                    text = _caption_text(str(b[4]) if len(b) > 4 else "")
+                    if text:
                         caption_blocks.append((float(b[0]), float(b[1]), float(b[2]), float(b[3]), text))
                 for img_idx, img in enumerate(page.get_images(full=True), start=1):
                     xref, width, height = img[0], img[2], img[3]
@@ -634,7 +1125,8 @@ def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[
                 # Save a labelled crop of the real PDF page around the caption.
                 page_added = figures[page_start:]
                 if caption_blocks and not any(f.get("caption") for f in page_added):
-                    for ci, (cx0, cy0, cx1, cy1, ctext) in enumerate(caption_blocks[:2], start=1):
+                    max_captions = int(os.environ.get("PPT_PAGE_CROP_MAX_PER_PAGE", "3") or "3")
+                    for ci, (cx0, cy0, cx1, cy1, ctext) in enumerate(caption_blocks[:max_captions], start=1):
                         try:
                             cm = CAPTION_RE.match(ctext)
                             label = ""
@@ -682,6 +1174,13 @@ def _extract_pdf_figures(path: Path, source_id: str, figure_dir: Path) -> tuple[
                 return figures, warnings
         except Exception as exc:
             warnings.append(f"fitz_figure_extraction_failed:{exc}")
+    # Poppler-only fallback: caption-bounded real page crops (works without PyMuPDF).
+    try:
+        crops = _extract_poppler_page_crops(path, source_id, figure_dir, figure_dir.parent, warnings)
+        if crops:
+            return crops, warnings
+    except Exception as exc:
+        warnings.append(f"poppler_page_crop_failed:{exc}")
     # pypdf embedded images, no caption association.
     if _has_module("pypdf"):
         try:
@@ -770,6 +1269,9 @@ def extract_all(spec: dict[str, Any], work_dir: str | os.PathLike[str]) -> tuple
                 warnings.extend(fwarn)
             elif ext == ".docx":
                 doc_chunks, doc_tables, meta = _extract_docx(path, source_id)
+                figs, fwarn = _extract_docx_figures(path, source_id, figure_dir)
+                figures.extend(figs)
+                warnings.extend(fwarn)
             elif ext in {".txt", ".md", ".rtf"}:
                 doc_chunks, doc_tables, meta = _extract_textdoc(path, source_id)
             elif ext in {".csv", ".tsv"}:

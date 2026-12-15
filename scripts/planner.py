@@ -265,6 +265,103 @@ def _match_figure(figures: list[dict[str, Any]], text: str, used_figs: set[str])
     return best[1] if best else None
 
 
+_GENERIC_SECTION_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.)]?\s*)?(?:abstract|introduction|background|related work|methods?|materials and methods|"
+    r"experimental|results?|discussion|conclusions?|limitations?|future work|references|acknowledg(?:e)?ments?|"
+    r"appendix|摘要|引言|背景|方法|结果|讨论|结论|局限|参考文献)\b",
+    re.I,
+)
+
+
+def _content_title(role: str, fallback: str, claim: str, section: str, language: str, index: int) -> str:
+    """Derive a short, claim-informed title instead of 'Key finding 1'."""
+    sec = normalize_ws(section or "")
+    sec_clean = re.sub(r"^\d+(?:\.\d+)*[.)]?\s*", "", sec).strip(" .:：")
+    if sec_clean and 5 <= len(sec_clean) <= 72 and not _GENERIC_SECTION_RE.match(sec_clean):
+        if not re.fullmatch(r"[\W\d_]+", sec_clean):
+            return sec_clean
+    text = normalize_ws(claim or "")
+    if not text:
+        return fallback
+    is_zh = bool(re.search(r"[\u4e00-\u9fff]", text))
+    if is_zh:
+        text = re.sub(r"^(?:结果表明|研究发现|研究表明|本研究表明|结果显示|我们发现|总之|综上(?:所述)?)[，,：:]*", "", text)
+        for sep in ("。", "；", ";", "，", ","):
+            if sep in text:
+                text = text.split(sep, 1)[0]
+        text = text.strip(" .。；;：:")
+        max_len = 34
+    else:
+        text = re.sub(
+            r"^(?:in summary|overall|here|we|our (?:results|study|findings)|this (?:study|paper|work)|the (?:results|study|findings))"
+            r"(?:\s+(?:show|shows|found|find|demonstrate|demonstrates|report|reports|suggest|suggests|indicate|indicates))?\s*[,;:]?\s*",
+            "", text, flags=re.I,
+        )
+        text = re.split(r"[,;:.]\s+|\s+(?:whereas|while|but|although|however|compared with|compared to|versus|vs\.?)\s+", text, maxsplit=1)[0].strip()
+        text = re.sub(r"\s+by\s+[-+]?\d+(?:\.\d+)?\s*%?$", "", text, flags=re.I)
+        text = re.sub(r"^(?:The|This|These|Our|We)\s+", "", text, flags=re.I).strip(" .,:;")
+        max_len = 68
+    if len(text) > max_len:
+        cut = text[:max_len + 1]
+        if not is_zh and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        text = cut.rstrip(" ,;:-—–").strip()
+    if 12 <= len(text) <= max_len and not re.fullmatch(r"[\W\d_]+", text):
+        title = text if is_zh else (text[0].upper() + text[1:])
+        return title.rstrip(" .,;:")
+    return fallback
+
+
+def _presenter_notes(
+    role: str, label: str, claim: str, claim_full: str, main: dict[str, Any],
+    figure_obj: dict[str, Any] | None, table_obj: dict[str, Any] | None,
+    claim_trunc: bool, language: str,
+) -> str:
+    locator = f"{main.get('source_id', '')} | {main.get('locator', '')}"
+    evidence_kind = "figure" if figure_obj else ("table" if table_obj else "")
+    if language == "zh":
+        notes = (
+            f"页面角色：{label}。核心主张：{claim}\n"
+            f"证据定位：{locator}。原文：\"{claim_full}\"\n"
+            "讲解提示：先用一句话陈述本页主张，再指向证据定位。"
+        )
+        if evidence_kind:
+            notes += f" 页面含真实来源{'图' if evidence_kind == 'figure' else '表'}；请读图注/表注及其定位，不要口述图上未标出的数字。"
+        if role == "background":
+            notes += " 过渡：把本页的缺口连接到下一页的研究问题。"
+        elif role == "methods":
+            notes += " 可能被问：样本、测量或对照是什么？请引用方法定位，不要补充未记录细节。"
+        elif role == "result":
+            notes += " 可能被问：效应大小和对照是什么？只复述证据中的数字，不现场计算新数字。"
+        elif role == "limitation":
+            notes += " 可能被问：这条局限限制哪一条结论？明确适用范围。"
+        elif role == "conclusion":
+            notes += " 回收开场问题，并用证据定位收束；不要引入新结论。"
+        if claim_trunc:
+            notes += " 页面主张用省略号截断；完整原文保存在证据映射中。"
+        return notes
+    notes = (
+        f"Slide role: {label}. One-sentence claim: {claim}\n"
+        f"Evidence: {locator}. Source text: \"{claim_full}\"\n"
+        "Presenter move: state the claim first, then point to the evidence locator."
+    )
+    if evidence_kind:
+        notes += f" This slide uses a real source {evidence_kind}; read its caption/locator and do not voice numbers not shown in it."
+    if role == "background":
+        notes += " Transition: connect this gap to the research question on the next slide."
+    elif role == "methods":
+        notes += " Likely question: what was measured, in which sample, and against what comparator? Answer from the methods locator, not memory."
+    elif role == "result":
+        notes += " Likely question: how large is the effect and what is the comparator? Re-state only the quoted numbers; do not compute new ones live."
+    elif role == "limitation":
+        notes += " Likely question: which claim does this caveat constrain? State the scope explicitly."
+    elif role == "conclusion":
+        notes += " Return to the opening question and close with the evidence locator; introduce no new claim."
+    if claim_trunc:
+        notes += " The on-slide claim is truncated with an ellipsis; the full verbatim sentence is preserved in the evidence map."
+    return notes
+
+
 def _slide_from_candidates(
     role: str,
     label: str,
@@ -321,24 +418,16 @@ def _slide_from_candidates(
             "figure_id": fig.get("id"),
             "confidence": fig.get("confidence", "medium"),
         }
-    if language == "zh":
-        notes = (
-            f"页面角色：{label}。核心主张：{claim}\n"
-            f"证据定位：{main['source_id']}，{main['locator']}。原文：\"{claim_full}\"\n"
-            "讲解提示：先陈述主张，再指向证据定位；页面中的数字保持原文写法，不取整、不补造。"
-        )
-    else:
-        notes = (
-            f"Slide role: {label}. One-sentence claim: {claim}\n"
-            f"Evidence: {main['source_id']} | {main['locator']}. Source text: \"{claim_full}\"\n"
-            "Presenter cue: state the claim first, then point to the evidence locator. Keep every number exactly as written in the source; do not round or extrapolate."
-        )
-    if claim_trunc:
-        notes += " The on-slide claim is truncated with an ellipsis; the full verbatim sentence is preserved in the evidence map."
+    table_obj = None
+    # Table binding happens later in auto_plan; notes for it are added there.
+    slide_title = label
+    if role not in {"title", "sources"}:
+        slide_title = _content_title(role, label, claim_full, main.get("section") or "", language, index)
+    notes = _presenter_notes(role, label, claim, claim_full, main, figure_obj, table_obj, claim_trunc, language)
     return {
         "id": f"S{index}",
         "role": role,
-        "title": label,
+        "title": slide_title,
         "section": main.get("section") or "",
         "claim": claim,
         "bullets": bullet_texts,
@@ -646,7 +735,24 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
                     "truncated": truncated,
                 }
                 target["layout_hint"] = "table"
+                if language == "zh":
+                    target["notes"] = (target.get("notes") or "") + " 页面含真实来源表；请按表注和行列定位讲解，不补充表中没有的数字。"
+                else:
+                    target["notes"] = (target.get("notes") or "") + " This slide contains a real source table; read its caption and locator, and do not voice values absent from it."
                 tables_bound = 1
+
+    # Keep content-slide titles distinct when two claims share a phrase.
+    seen_titles: dict[str, int] = {}
+    for s in slides:
+        if s.get("role") in {"title", "sources"}:
+            continue
+        base = normalize_ws(s.get("title") or "")
+        if not base:
+            continue
+        count = seen_titles.get(base, 0) + 1
+        seen_titles[base] = count
+        if count > 1:
+            s["title"] = f"{base} ({count})"
 
     return {
         "schema_version": "slide-workorder/v1",

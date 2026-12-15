@@ -73,6 +73,8 @@ This is deliberately **per-slide**: a number that exists only on another page/so
 - Template master/layout/theme XML hashes unchanged (generate mode).
 - Edit ops that failed are reported.
 - Renderer manifest missing fonts and blank preview pages are recorded as warnings when available.
+- PDF page-crop figures can come from PyMuPDF or a Poppler fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow); both are labelled real crops. DOCX embedded media is mapped to nearby captions; XLSX uses openpyxl or an OOXML XML fallback including merged headers.
+- `contract_validation` checks mirrored output-contract keys against basic JSON-schema types/required nested keys; type mismatches are errors.
 - `PPT_OCR_BUDGET_SEC` and `PPT_RENDER_BUDGET_SEC` cap worst-case OCR/render attempts; budget exhaustion is reported explicitly.
 
 ## Render status

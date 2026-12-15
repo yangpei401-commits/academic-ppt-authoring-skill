@@ -196,7 +196,9 @@ def main() -> int:
             errors.append(f"generate: slide {si} missing notes")
 
     # --- Explicit workorder with a real synthetic figure ---
-    fig_path = base / "synthetic_demo_figure.png"
+    # Place the synthetic figure in the input directory so the media-path
+    # whitelist treats it like a real organizer-supplied figure.
+    fig_path = gen_in / "synthetic_demo_figure.png"
     _make_synthetic_figure(fig_path)
     wo = json.loads((gen_work / "slide-workorder.json").read_text(encoding="utf-8"))
     for slide in wo.get("slides", []):

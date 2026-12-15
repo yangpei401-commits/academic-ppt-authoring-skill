@@ -16,12 +16,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from common import read_json, write_json
-from verify_export import numeric_audit, verify_claim_grounding, verify_evidence
+from common import allowed_media_roots, is_path_within_roots, read_json, write_json
+from verify_export import edited_claim_slides, numeric_audit, verify_claim_grounding, verify_evidence
 
 
-def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict[str, Any] | None = None) -> dict[str, Any]:
+def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict[str, Any] | None = None, work_dir: str | Path | None = None) -> dict[str, Any]:
     spec = dict(spec or {})
+    if work_dir:
+        spec["_work_dir"] = str(work_dir)
     for key in ("case_id", "title", "audience", "language"):
         spec.setdefault(key, workorder.get(key))
     evidence_map, verification = verify_evidence(workorder, source_index)
@@ -32,6 +34,7 @@ def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict
     if not isinstance(slides, list):
         schema_issues.append({"type": "slides_not_list", "severity": "error"})
         slides = []
+    roots = allowed_media_roots(spec, work_dir)
     for i, s in enumerate(slides, start=1):
         if not isinstance(s, dict):
             schema_issues.append({"type": "slide_not_object", "slide": i, "severity": "error"})
@@ -45,6 +48,22 @@ def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict
             p = fig.get("path")
             if not p or not Path(str(p)).exists():
                 schema_issues.append({"type": "figure_path_missing", "slide": i, "path": p, "severity": "error"})
+            elif roots and not is_path_within_roots(str(p), roots):
+                schema_issues.append({"type": "figure_path_outside_allowed_roots", "slide": i, "path": p, "severity": "error"})
+    # Explicit edit-mode semantic rewrites are validated with the same contract.
+    edited = workorder.get("edited_claims") or []
+    if isinstance(edited, list) and edited:
+        claim_workorder = {"case_id": spec.get("case_id"), "mode": "edit", "slides": edited_claim_slides(workorder)}
+        ev2, ver2 = verify_evidence(claim_workorder, source_index)
+        cf2 = verify_claim_grounding(claim_workorder)
+        num2 = numeric_audit(claim_workorder, source_index, spec)
+        verification.setdefault("issues", []).extend(ver2.get("issues") or [])
+        for key in ("evidence_items", "verified_items", "unverified_items"):
+            verification[key] = int(verification.get(key) or 0) + int(ver2.get(key) or 0)
+        fidelity.setdefault("issues", []).extend(cf2.get("issues") or [])
+        numeric.setdefault("issues", []).extend(num2.get("issues") or [])
+        numeric["issue_count"] = len(numeric.get("issues") or [])
+        numeric["checked_tokens"] = int(numeric.get("checked_tokens") or 0) + int(num2.get("checked_tokens") or 0)
     counts = {
         "evidence_items": verification.get("evidence_items", 0),
         "evidence_verified": verification.get("verified_items", 0),
@@ -82,6 +101,7 @@ def main() -> int:
     ap.add_argument("--workorder", required=True)
     ap.add_argument("--source-index", required=True)
     ap.add_argument("--spec", help="Optional case_contract.json for title/audience metadata")
+    ap.add_argument("--work", help="Optional work directory for allowed media roots")
     ap.add_argument("--report", help="Optional JSON report path")
     args = ap.parse_args()
     workorder = read_json(args.workorder, None)
@@ -90,7 +110,8 @@ def main() -> int:
         print("ERROR: workorder is not a JSON object")
         return 1
     spec = read_json(args.spec, {}) if args.spec else {}
-    report = validate(workorder, source_index, spec)
+    work_dir = args.work or str(Path(args.source_index).resolve().parent)
+    report = validate(workorder, source_index, spec, work_dir=work_dir)
     if args.report:
         write_json(args.report, report)
     print(json.dumps({"passed": report["passed"], "summary": report["summary"]}, ensure_ascii=False, indent=2))

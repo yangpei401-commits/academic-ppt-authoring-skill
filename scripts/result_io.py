@@ -46,6 +46,116 @@ def _wants_object(desc: str) -> bool:
     return any(tok in low for tok in ("dict", "object", "mapping", "object结构", "映射对象", "键值"))
 
 
+def _schema_for_key(contract: Any, key: str) -> Any:
+    if isinstance(contract, dict):
+        props = contract.get("properties") if isinstance(contract.get("properties"), dict) else None
+        if props:
+            for k, v in props.items():
+                if str(k) == key or _norm_key(str(k)) == _norm_key(key):
+                    return v
+        for k, v in contract.items():
+            if str(k) == key or _norm_key(str(k)) == _norm_key(key):
+                return v
+        if isinstance(contract.get("schema"), dict):
+            return _schema_for_key(contract["schema"], key)
+    return None
+
+
+def _expected_types(schema: Any) -> set[str]:
+    if isinstance(schema, dict):
+        t = schema.get("type")
+        if isinstance(t, str):
+            return {t}
+        if isinstance(t, list):
+            return {str(x) for x in t}
+        return set()
+    if isinstance(schema, str):
+        low = schema.lower()
+        types: set[str] = set()
+        if any(w in low for w in ("list", "array", "列表", "数组")):
+            types.add("array")
+        if any(w in low for w in ("object", "dict", "mapping", "对象", "映射")):
+            types.add("object")
+        if any(w in low for w in ("bool", "布尔")):
+            types.add("boolean")
+        if any(w in low for w in ("int", "number", "float", "整数", "数字")):
+            types.update({"number", "integer"})
+        if any(w in low for w in ("path", "string", "str", "路径", "文本", "文件")):
+            types.add("string")
+        return types
+    return set()
+
+
+def _value_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[dict[str, Any]], depth: int = 0) -> int:
+    if depth > 4 or schema is None:
+        return 0
+    checked = 0
+    if isinstance(schema, str):
+        types = _expected_types(schema)
+        if types and value is not None:
+            checked += 1
+            actual = _value_type(value)
+            if actual not in types and not (actual == "number" and "integer" in types):
+                issues.append({"type": "contract_type_mismatch", "path": path, "expected": sorted(types), "actual": actual, "severity": "error"})
+        return checked
+    if isinstance(schema, dict) and value is not None:
+        types = _expected_types(schema)
+        if types:
+            checked += 1
+            actual = _value_type(value)
+            ok = actual in types or (actual == "number" and "integer" in types) or (actual == "integer" and "number" in types)
+            if not ok:
+                issues.append({"type": "contract_type_mismatch", "path": path, "expected": sorted(types), "actual": actual, "severity": "error"})
+        if isinstance(value, dict):
+            req = schema.get("required")
+            if isinstance(req, list):
+                for k in req:
+                    if isinstance(k, str) and k not in value:
+                        issues.append({"type": "contract_required_key_missing", "path": f"{path}.{k}", "severity": "error"})
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                for k, sub in props.items():
+                    if k in value:
+                        checked += _validate_against_schema(value[k], sub, f"{path}.{k}", issues, depth + 1)
+        if isinstance(value, list) and isinstance(schema.get("items"), dict):
+            for i, item in enumerate(value[:20]):
+                checked += _validate_against_schema(item, schema["items"], f"{path}[{i}]", issues, depth + 1)
+    return checked
+
+
+def validate_output_contract(result: dict[str, Any], contract: Any, keys: list[str]) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    checked = 0
+    if isinstance(contract, dict) and isinstance(contract.get("required"), list):
+        for k in contract["required"]:
+            if isinstance(k, str) and k not in result:
+                issues.append({"type": "contract_required_key_missing", "path": k, "severity": "error"})
+    for key in keys:
+        if key not in result:
+            issues.append({"type": "contract_key_missing", "path": key, "severity": "error"})
+            continue
+        schema = _schema_for_key(contract, key)
+        if schema is not None:
+            checked += _validate_against_schema(result.get(key), schema, key, issues)
+    return {"checked": checked, "issue_count": len(issues), "issues": issues, "passed": not any(i.get("severity") == "error" for i in issues)}
+
+
 def map_contract_key(key: str, contract: Any, ctx: dict[str, Any]) -> tuple[Any, str]:
     nk = _norm_key(key)
     desc = _contract_description(contract, key)
@@ -516,6 +626,25 @@ def build_result(
         if val is None:
             result["null_reasons"][key] = "No value could be derived from this run; see exceptions and checks for details."
     result["contract_fields"] = contract_fields
+
+    # Schema-aware validation of mirrored contract values (including nested
+    # required keys and basic JSON-schema types). Nulls remain explicit with
+    # null_reasons; type mismatches are reported rather than hidden.
+    contract_validation = validate_output_contract(result, contract, list(spec.get("output_contract_keys") or []))
+    result["contract_validation"] = contract_validation
+    checks["contract_validation"] = contract_validation
+    if not contract_validation.get("passed"):
+        reasons = checks.setdefault("partial_reasons", [])
+        if "contract_validation_failed" not in reasons:
+            reasons.append("contract_validation_failed")
+        if result.get("status") == "complete":
+            result["status"] = "partial"
+            result["outcome"] = "partial"
+        for issue in contract_validation.get("issues") or []:
+            if issue.get("severity") == "error":
+                msg = f"contract_validation: {issue.get('type')} {issue.get('path')}"
+                if msg not in result.get("exceptions", []):
+                    result.setdefault("exceptions", []).append(msg)
 
     # Ensure case_id is never overwritten by an alias mapping.
     result["case_id"] = spec.get("case_id")

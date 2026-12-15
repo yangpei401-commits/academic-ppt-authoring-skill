@@ -26,7 +26,7 @@ from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 from lxml import etree
 
-from common import cjk_ratio, ensure_dir, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
+from common import allowed_media_roots, cjk_ratio, ensure_dir, is_path_within_roots, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
 
 try:
     from PIL import Image  # type: ignore
@@ -655,6 +655,25 @@ def _add_evidence_marker(slide: Any, plan: dict[str, Any], style: dict[str, Any]
 # Slide population
 # ---------------------------------------------------------------------------
 
+def _add_bare_chrome(slide: Any, style: dict[str, Any], title_slide: bool, slide_w: int, slide_h: int) -> None:
+    """Restrained accent geometry for the fallback bare deck only."""
+    try:
+        if title_slide:
+            shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(0.18), slide_h)
+        else:
+            shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.65), Inches(1.32), Inches(1.15), Inches(0.055))
+        shape.name = "Bare accent"
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = style.get("accent")
+        shape.line.fill.background()
+        try:
+            shape.shadow.inherit = False
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def _populate_slide(
     prs: Presentation,
     slide: Any,
@@ -665,6 +684,7 @@ def _populate_slide(
     style: dict[str, Any],
     spec: dict[str, Any],
     template_used: bool,
+    work_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     slide_w, slide_h = int(prs.slide_width), int(prs.slide_height)
     hint = plan.get("layout_hint") or plan.get("role") or "content"
@@ -683,6 +703,8 @@ def _populate_slide(
         if not table_rows:
             table_obj = None
     info: dict[str, Any] = {"warnings": [], "font_sizes": {}, "title": title_text}
+    if not template_used:
+        _add_bare_chrome(slide, style, hint == "title" or plan.get("role") == "title", slide_w, slide_h)
 
     title_shape = _find_title_shape(slide)
     subtitle_shape = _find_subtitle_shape(slide)
@@ -819,7 +841,10 @@ def _populate_slide(
     # Add figure and caption only after text layout is settled.
     if figure:
         fig_path = figure.get("path") or ""
-        if image_rect and Path(fig_path).exists():
+        if fig_path and not is_path_within_roots(fig_path, allowed_media_roots(spec, work_dir)):
+            info["warnings"].append("figure_path_outside_allowed_roots")
+            fig_path = ""
+        if image_rect and fig_path and Path(fig_path).exists():
             pic = _add_picture_fit(slide, fig_path, _rect_within(image_rect, slide_w, slide_h))
             if pic is None:
                 info["warnings"].append("figure_insert_failed")
@@ -957,7 +982,7 @@ def build_generate(spec: dict[str, Any], plan: dict[str, Any], source_index: dic
         else:
             layout, profile = _choose_layout(prs, hint, used_layouts)
         slide = prs.slides.add_slide(layout)
-        info = _populate_slide(prs, slide, profile, slide_plan, idx, total, style, spec, template_used)
+        info = _populate_slide(prs, slide, profile, slide_plan, idx, total, style, spec, template_used, work_dir)
         info.update({"index": idx, "role": slide_plan.get("role"), "layout": profile["name"]})
         slide_infos.append(info)
         for w in info.get("warnings", []):
@@ -1224,7 +1249,7 @@ def _insert_slide_from_op(prs: Presentation, op: dict[str, Any], style: dict[str
     hint = plan.get("layout_hint") or "content"
     layout, profile = _choose_layout(prs, hint, used_layouts, force_blank=not template_used)
     new_slide = prs.slides.add_slide(layout)
-    _populate_slide(prs, new_slide, profile, plan, len(prs.slides), len(prs.slides) + 1, style, spec, template_used)
+    _populate_slide(prs, new_slide, profile, plan, len(prs.slides), len(prs.slides) + 1, style, spec, template_used, spec.get("_work_dir"))
     after = op.get("to") or op.get("after") or op.get("slide")
     new_idx = len(prs.slides)
     if isinstance(after, int) and 1 <= after <= new_idx and op.get("after") is not None:
@@ -1466,6 +1491,11 @@ def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str
                     res["detail"] = name
             elif name == "replace_image":
                 path = op.get("path") or op.get("image") or ""
+                if path and not is_path_within_roots(path, allowed_media_roots(spec, spec.get("_work_dir"))):
+                    res["status"] = "failed"
+                    res["detail"] = "image_path_outside_allowed_roots"
+                    results.append(res)
+                    continue
                 target = None
                 for sh in slide.shapes:
                     if sh.shape_type == MSO_SHAPE_TYPE.PICTURE:
@@ -1517,6 +1547,8 @@ def build_edit(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[st
     style = theme_style(prs)
     used_layouts: dict[int, int] = {}
     ops = plan.get("ops") or []
+    spec = dict(spec)
+    spec["_work_dir"] = str(work_dir)
     op_results = apply_edit_ops(prs, ops, style, spec, template_used=True, used_layouts=used_layouts)
     if not ops:
         warnings.append("edit_ops_empty_deck_left_unchanged")

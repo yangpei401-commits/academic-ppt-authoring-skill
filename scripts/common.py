@@ -205,6 +205,52 @@ def flatten_strings(value: Any, limit: int = 2000) -> list[str]:
     return out
 
 
+def allowed_media_roots(spec: dict[str, Any], work_dir: str | os.PathLike[str] | None = None) -> list[Path]:
+    roots: list[Path] = []
+    for key in ("input_dir",):
+        if spec.get(key):
+            roots.append(Path(str(spec[key])).resolve())
+    if work_dir:
+        roots.append(Path(work_dir).resolve())
+    if spec.get("_work_dir"):
+        roots.append(Path(str(spec["_work_dir"])).resolve())
+    for src in spec.get("source_files") or []:
+        try:
+            roots.append(Path(str(src.get("path") if isinstance(src, dict) else src)).resolve().parent)
+        except Exception:
+            pass
+    for key in ("template_path", "starting_deck_path"):
+        if spec.get(key):
+            try:
+                roots.append(Path(str(spec[key])).resolve().parent)
+            except Exception:
+                pass
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        k = str(r)
+        if k not in seen:
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def is_path_within_roots(path: str | os.PathLike[str], roots: list[Path]) -> bool:
+    try:
+        p = Path(path).resolve()
+    except Exception:
+        return False
+    if os.environ.get("PPT_ALLOW_EXTERNAL_FIGURES", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    for r in roots:
+        try:
+            p.relative_to(Path(r).resolve())
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def unique_preserve(items: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []

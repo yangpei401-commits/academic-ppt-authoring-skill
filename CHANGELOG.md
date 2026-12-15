@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 — 2026-12-15
+
+- Added Poppler-only PDF page-crop fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow), caption search inside merged bbox blocks, and configurable per-page caption cap; verified locally without PyMuPDF.
+- Added DOCX embedded-image extraction with nearby Figure/Table captions and detailed locators; XLSX extraction now works without openpyxl via OOXML XML fallback, including shared strings, inline strings, multiple sheets and merged-cell header fill.
+- Added edit-mode `edited_claims`: optional new claim/bullets/notes with verbatim evidence are converted to ops, then checked by evidence, claim-fidelity, numeric-audit and actual-deck consistency; `validate_workorder.py` validates them before building.
+- Deterministic planner now derives claim-informed slide titles instead of generic "Key finding N", adds distinct-title dedupe, and produces role-aware presenter notes with transitions, caveats and likely Q&A.
+- Authoring packet has a global char budget (`--max-total-chars`, default 30000), task-keyword prioritization and `packet_truncated` / omitted-sections metadata.
+- Bare primary decks now get restrained accent chrome; standard-library fallback renders real OOXML tables instead of flattening them to text lines.
+- Added media-path allowlist (`input`/work/source roots; `PPT_ALLOW_EXTERNAL_FIGURES=1` override) for generated/edited figures and validation.
+- Added schema-aware `output_contract` validation (`contract_validation`, nested required keys and type checks), actionable review-report `fix` fields, and shipped `scripts/self_test.py` with fast and `--full` modes.
+- Updated local smoke fixture to keep the synthetic figure inside the input root and refreshed docs/tests.
+
 ## 0.2.0 — 2026-12-15
 
 - Added controlled paraphrase/translation contract: verbatim `evidence.quote`, verified claim numbers/direction/negation, `verify_claim_grounding`.

@@ -16,6 +16,7 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 | `slides` | list | ordered slide plans |
 | `ops` | list | edit operations (edit mode) |
 | `ops_unparsed` | list | natural-language clauses not executed |
+| `edited_claims` | list | edit-mode semantic rewrite entries (`slide`, `claim`, `bullets`, `notes`, `evidence`); converted to ops then re-verified |
 | `planning` | object | planner metadata/warnings |
 
 ## Slide fields
@@ -61,7 +62,7 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 }
 ```
 
-Only real files are inserted. `kind` may be `raster` (embedded/input image) or `page_crop` (labelled real PDF page crop produced by PyMuPDF for vector/multi-panel figures). `confidence` and overlap matching are recorded by the planner; low-confidence candidates are not forced onto slides. Figure locators are checked against label/caption text on the cited page when page chunks exist.
+Only real files are inserted. `kind` may be `raster` (embedded/input image), `docx_image` (extracted DOCX media), or `page_crop` (labelled real PDF page crop produced by PyMuPDF or Poppler for vector/multi-panel figures). `confidence` and overlap matching are recorded by the planner; low-confidence candidates are not forced onto slides. Figure locators are checked against label/caption text on the cited page when page chunks exist.
 
 ## Table object
 
@@ -82,6 +83,28 @@ Tables are copied from the extracted source table. Auto-planning binds one only 
 
 Every op has `op` (or alias `operation`/`action`/`type`) and `slide` (1-based), except whole-deck `replace_text` with `"scope": "all"`. `slide` may be a list such as `[2,3]` for range-safe content ops. See `template-and-edit-rules.md` for the field table and semantics; new semantic ops are `set_claim`, `delete_bullet` and `compress_slide`.
 
+## `edited_claims` (edit mode)
+
+When rewriting existing slides semantically, supply explicit evidence per changed slide:
+
+```json
+{
+  "slide": 4,
+  "claim": "Structured condition: primary endpoint +18.5% vs +7.2% in control.",
+  "bullets": ["Optional support bullet with a verbatim quote."],
+  "notes": "Optional speaker note.",
+  "evidence": [
+    {"source_id": "source_note", "locator": "¶4 §Results", "quote": "Exact source sentence.", "role": "claim"}
+  ]
+}
+```
+
+The pipeline generates `set_bullets`/`set_claim`/`set_title`/`set_notes` ops and verifies evidence, claim numeric/direction/negation fidelity, per-slide numeric audit (only against these evidence quotes/locators) and final-deck consistency. `validate_workorder.py` runs the same checks before build.
+
+## Figure media paths
+
+Authored figure paths must exist and resolve under the input directory, work directory, source-file parents or template/deck parents. `validate_workorder.py` reports `figure_path_outside_allowed_roots`; set `PPT_ALLOW_EXTERNAL_FIGURES=1` only for a trusted caller deliberately using an external figure.
+
 ## Contract mapping
 
 If `case.json` provides `output_contract` (list, dict, schema, or comma/newline string), the result writer mirrors every key with a sensible value:
@@ -95,4 +118,4 @@ If `case.json` provides `output_contract` (list, dict, schema, or comma/newline 
 - `uncertainty` -> list of caveats,
 - paths/diffs/notes/versions -> corresponding artifact.
 
-`contract_fields` records how each key was mapped and its type; null values have a reason in `null_reasons`.
+`contract_fields` records how each key was mapped and its type; null values have a reason in `null_reasons`. `contract_validation` additionally checks top-level/nested JSON-schema `type`, `required` and basic item types against the mirrored result; type mismatches are reported in checks/exceptions and downgrade an otherwise complete run to `partial`.

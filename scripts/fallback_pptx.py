@@ -23,7 +23,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-from common import cjk_ratio, ensure_dir, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
+from common import allowed_media_roots, cjk_ratio, ensure_dir, is_path_within_roots, normalize_match, normalize_ws, sha256_bytes, sha256_text, truncate_text
 
 NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -359,6 +359,48 @@ def _pic_xml(shape_id: int, name: str, rid: str, rect: tuple[int, int, int, int]
     )
 
 
+def _table_xml(shape_id: int, name: str, rect: tuple[int, int, int, int], rows: list[list[str]], style: dict[str, str], font_size: float = 9.5) -> str:
+    x, y, w, h = rect
+    clean_rows: list[list[str]] = []
+    for row in rows[:10]:
+        if not isinstance(row, list):
+            continue
+        clean_rows.append([normalize_ws("" if c is None else str(c)) for c in row[:6]])
+    if not clean_rows:
+        return ""
+    ncols = max(len(r) for r in clean_rows)
+    nrows = len(clean_rows)
+    for r in clean_rows:
+        while len(r) < ncols:
+            r.append("")
+    col_w = max(1, int(w / max(1, ncols)))
+    row_h = max(int(0.28 * 914400), int(h / max(1, nrows)))
+    accent, text_color, font = style.get("accent", "1F4E79"), style.get("text", "1F2937"), style.get("latin_font", "Arial")
+    grid = "".join(f'<a:gridCol w="{col_w}"/>' for _ in range(ncols))
+    trs = []
+    for ri, row in enumerate(clean_rows):
+        tcs = []
+        for ci, cell in enumerate(row):
+            header = ri == 0
+            fill = accent if header else ("F2F6FB" if ri % 2 == 0 else "FFFFFF")
+            color = "FFFFFF" if header else text_color
+            tx = _paragraph_xml(cell, font_size, header, color, font, bullet=False, space_after=0)
+            tcs.append(
+                f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{tx}</a:txBody>'
+                f'<a:tcPr marL="45720" marR="45720" marT="22860" marB="22860" anchor="ctr">'
+                f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill></a:tcPr></a:tc>'
+            )
+        trs.append(f'<a:tr h="{row_h}">{"".join(tcs)}</a:tr>')
+    return (
+        f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{shape_id}" name="{xml_escape(name)}"/>'
+        f'<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>'
+        f'<p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        f'<a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}}</a:tableStyleId></a:tblPr>'
+        f'<a:tblGrid>{grid}</a:tblGrid>{"".join(trs)}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+    )
+
+
 def _wrap_slide(shapes: list[str]) -> bytes:
     inner = "".join(shapes)
     xml = (
@@ -401,17 +443,8 @@ def _shape_plan_slide(
     claim = normalize_ws(plan.get("claim") or "")
     bullets = [normalize_ws(b) for b in (plan.get("bullets") or []) if normalize_ws(b)]
     table_obj = plan.get("table") if isinstance(plan.get("table"), dict) else None
-    if table_obj and not image_info:
-        # Degraded mode: preserve real table rows as readable text lines instead of a native table.
-        for row in (table_obj.get("rows") or [])[:5]:
-            if isinstance(row, list):
-                line = " | ".join(normalize_ws(str(c)) for c in row[:4] if normalize_ws(str(c)))
-                if line and line not in bullets:
-                    bullets.append(line)
-        if table_obj.get("locator"):
-            caption = normalize_ws(table_obj.get("caption") or table_obj.get("locator"))
-            if caption not in bullets:
-                bullets.append(caption)
+    if table_obj and image_info:
+        table_obj = None
     notes = plan.get("notes") or ""
     accent, text_color, muted, font = style["accent"], style["text"], style["muted"], style["latin_font"]
 
@@ -452,11 +485,16 @@ def _shape_plan_slide(
             body_rect = (int(0.75 * 914400), int(1.55 * 914400), sw - int(1.5 * 914400), int(5.05 * 914400))
         body_rect = (max(0, body_rect[0]), max(int(0.95 * 914400), body_rect[1]), max(int(2.0 * 914400), body_rect[2]), max(int(1.0 * 914400), body_rect[3]))
         image_rect = None
+        table_rect = None
         text_rect = body_rect
         if image_info:
             text_rect = (body_rect[0], body_rect[1], int(body_rect[2] * 0.49), body_rect[3])
             img_left = body_rect[0] + text_rect[2] + int(0.22 * 914400)
             image_rect = (img_left, body_rect[1], max(int(1.8 * 914400), body_rect[0] + body_rect[2] - img_left), max(int(1.2 * 914400), int(body_rect[3] * 0.78)))
+        elif table_obj:
+            text_rect = (body_rect[0], body_rect[1], int(body_rect[2] * 0.47), body_rect[3])
+            table_left = body_rect[0] + text_rect[2] + int(0.22 * 914400)
+            table_rect = (table_left, body_rect[1], max(int(2.2 * 914400), body_rect[0] + body_rect[2] - table_left), max(int(1.5 * 914400), int(body_rect[3] * 0.78)))
         paragraphs: list[dict[str, Any]] = []
         if claim:
             csize = _fit_font([claim] + bullets, text_rect[2], text_rect[3], 19, 12)
@@ -471,6 +509,23 @@ def _shape_plan_slide(
         if image_info and image_rect:
             add_textbox("Figure caption", (image_rect[0], image_rect[1] + image_rect[3] + int(0.06 * 914400), image_rect[2], int(0.75 * 914400)),
                         [{"text": image_info["caption"], "size": 9.5, "bold": False, "color": muted, "font": font, "bullet": False}],)
+        if table_obj and table_rect:
+            rows = table_obj.get("rows") or []
+            tfont = max(7.5, min(10.5, 10.5 - 0.4 * max(0, len(rows) - 5)))
+            table_xml = _table_xml(sid, "Source table", table_rect, rows, style, font_size=tfont)
+            if table_xml:
+                shapes.append(table_xml)
+                sid += 1
+                cap_top = min(table_rect[1] + table_rect[3] + int(0.05 * 914400), sh - int(0.95 * 914400))
+                cap_h = max(int(0.28 * 914400), min(int(0.72 * 914400), sh - int(0.66 * 914400) - cap_top))
+                cap_parts = [normalize_ws(table_obj.get("caption") or "Source table")]
+                loc = normalize_ws(table_obj.get("locator") or "")
+                if loc and loc.lower() not in cap_parts[0].lower():
+                    cap_parts.append(f"[{loc}]")
+                if table_obj.get("truncated"):
+                    cap_parts.append("excerpt: first 10 rows")
+                add_textbox("Table caption", (table_rect[0], cap_top, table_rect[2], cap_h),
+                            [{"text": truncate_text(" ".join(cap_parts), 180)[0], "size": 8.5, "bold": False, "color": muted, "font": font, "bullet": False}])
 
     # Evidence marker + footer + page number.
     ev = []
@@ -664,7 +719,7 @@ def _build_generation_parts(template_path: str | None, spec: dict[str, Any], pla
         boxes = _layout_boxes(parts, layout_path, sw, sh)
         image_info = None
         fig = sp.get("figure") or None
-        if fig and fig.get("path") and Path(fig["path"]).exists():
+        if fig and fig.get("path") and is_path_within_roots(fig["path"], allowed_media_roots(spec, spec.get("_work_dir"))) and Path(fig["path"]).exists():
             fig_path = Path(fig["path"])
             ext = fig_path.suffix.lower().lstrip(".") or "png"
             if ext == "jpg":
@@ -723,6 +778,8 @@ def _build_generation_parts(template_path: str | None, spec: dict[str, Any], pla
 
 
 def build_generate_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[str, Any], out_path: str | os.PathLike[str], work_dir: str | os.PathLike[str]) -> dict[str, Any]:
+    spec = dict(spec)
+    spec["_work_dir"] = str(work_dir)
     parts, info = _build_generation_parts(spec.get("template_path"), spec, plan, source_index)
     _write_pkg(out_path, parts)
     info["output_path"] = str(out_path)
@@ -1095,7 +1152,9 @@ def _new_slide_from_plan(parts: dict[str, bytes], plan: dict[str, Any], slide_no
     image_info = None
     fig_obj = plan.get("figure") if isinstance(plan.get("figure"), dict) else None
     fp = Path(fig_obj.get("path") or "") if fig_obj else None
-    if fig_obj and fig_obj.get("path") and fp.is_file():
+    if fig_obj and fp is not None and not is_path_within_roots(str(fp), allowed_media_roots(spec, spec.get("_work_dir"))):
+        fp = None
+    if fig_obj and fig_obj.get("path") and fp is not None and fp.is_file():
         ext = fp.suffix.lower().lstrip(".") or "png"
         if ext == "jpg":
             ext = "jpeg"
@@ -1359,6 +1418,8 @@ def _compress_sp(sp: ET.Element, max_bullets: int = 2, max_chars: int | None = N
 
 
 def build_edit_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[str, Any], out_path: str | os.PathLike[str], work_dir: str | os.PathLike[str]) -> dict[str, Any]:
+    spec = dict(spec)
+    spec["_work_dir"] = str(work_dir)
     starting = spec.get("starting_deck_path")
     if not starting or not Path(starting).exists():
         raise FileNotFoundError("starting_deck_missing")
@@ -1538,8 +1599,12 @@ def build_edit_fallback(spec: dict[str, Any], plan: dict[str, Any], source_index
                         _set_notes_in_part(parts, npath, str(text), append=(name == "add_notes"))
                         res["status"], res["detail"] = "completed", name
             elif name == "replace_image":
-                ok, detail = _replace_image_fallback(parts, slide_path, op.get("path") or op.get("image") or "")
-                res["status"], res["detail"] = ("completed", detail) if ok else ("failed", detail)
+                image_path = op.get("path") or op.get("image") or ""
+                if image_path and not is_path_within_roots(image_path, allowed_media_roots(spec, spec.get("_work_dir"))):
+                    res["status"], res["detail"] = "failed", "image_path_outside_allowed_roots"
+                else:
+                    ok, detail = _replace_image_fallback(parts, slide_path, image_path)
+                    res["status"], res["detail"] = ("completed", detail) if ok else ("failed", detail)
             else:
                 res["detail"] = "unsupported_op"
             if res["status"] != "completed":

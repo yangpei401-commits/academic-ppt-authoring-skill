@@ -35,7 +35,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
   --input /input --output /app/output --work /app/work
 ```
 
-提交包只含文本文件（`.md/.py/.json/.txt`），不含 PPTX/PDF/DOCX 二进制、凭据、API key 或符号链接；文件数与体积均低于限制。
+提交包只含文本文件（`.md/.py/.json/.txt`），当前 37 个文件、约 711 KB，不含 PPTX/PDF/DOCX 二进制、凭据、API key 或符号链接；文件数与体积均低于限制。
 
 ### 核心设计
 
@@ -43,6 +43,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
    - 逐句抽取真实来源文本，按 slide role 评分并去重。
    - 识别 empirical/review/theory 文档类型并切换页序角色；综述使用 landscape/theme，理论论文突出 proposition/result。
    - 主句预留策略：先保留结论/局限/背景/方法主句，再分配结果主句，避免结论句被误用为“Key finding 2”；候选选择加入 MMR 多样性惩罚，支持要点优先同段/同节，并允许同源相邻块兜底。
+   - 标题从 section 与 claim 的核心短语生成（不再机械使用 `Key finding N`），重名自动加序号；讲稿补充过渡、限制、可能追问与证据定位。
    - 支持中英文长度阈值、角色标签、来源定位与可选真实表格绑定；PDF 标题候选避开期刊页眉/图注。
    - 无法解析的编辑指令不猜测，进入 `ops_unparsed`。
 
@@ -55,7 +56,8 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 3. **部件级与语义编辑**
    - 支持 `set_title`、`set_subtitle`、`set_claim`、`replace_text`、`set_bullets`、`append_bullets`、`delete_bullet`、`compress_slide`、`set_notes`、`add_notes`、`delete_slide`、`move_slide`、`duplicate_slide`、`replace_image`、`insert_slide`。
    - 内容操作支持 slide 列表/范围；`replace_text` 支持全篇 `scope=all`。
-   - `set_claim` 可携带证据元数据；`compress_slide` 只删除多余要点/截断主张并记录 removed/truncated，不编造新内容。
+   - `edited_claims`：编辑 workorder 可给出某页的新 claim/bullets/notes 与逐字 evidence，自动转换为 `set_bullets`/`set_claim`/`set_title`/`set_notes`，并在最终 PPTX 上重新做证据、数字、方向、否定与一致性校验。
+   - `compress_slide` 只删除多余要点/截断主张并记录 removed/truncated，不编造新内容。
    - 只改请求对象，保留其余形状/备注/版式；生成前后快照，输出逐页差异；编辑后的逐页内容映射回来源 chunk，未匹配文本显式列出。
    - 版本目录保存起始稿与最终稿，`rollback.py` 恢复并校验哈希。
 
@@ -69,29 +71,37 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 5. **诚实渲染、资源探测与降级**
    - 支持 LibreOffice/soffice、`office-renderer` 多种调用形式、`OFFICE_RENDERER_BIN`/`OFFICE_RENDERER_CMD`；读取 `environment/resources.yaml` 的 renderer 提示。
    - OCR 与渲染设置总时间预算（`PPT_OCR_BUDGET_SEC`、`PPT_RENDER_BUDGET_SEC`），避免最坏情况越过 900 秒执行预算；预算耗尽显式记录。
-   - 支持 PDF 真实页面裁图（PyMuPDF，`kind=page_crop`）作为矢量/多面板图的真实来源，不重绘。
+   - 支持 PDF 真实页面裁图：PyMuPDF 优先；无 PyMuPDF 时用 Poppler `pdftotext -bbox-layout` + `pdftoppm` + Pillow 裁出带 caption 的真实页图；保证非 ASCII 工作路径可用。
+   - DOCX 提取 `word/media` 真实图片并按邻近 caption 绑定定位；XLSX 在无 openpyxl 时走 OOXML XML 回退（共享字符串、inline string、多数 sheet、合并表头填充）。
    - 无渲染器时不伪造 PDF，写明确标注的 Pillow 布局代理图，`render_status=proxy_only`，并保持 `status=partial`。
    - 记录渲染器 manifest 的缺字体告警与空白预览页；图像型 renderer 汇编 PDF 时明确标注 `pdf_assembled_from_real_office_rendered_images`。
-   - 缺少 `python-pptx` 时启用纯标准库 OOXML 降级，仍产出合法可编辑 PPTX、备注与常见编辑操作，并标记 `engine=fallback_ooxml`。
+   - 缺少 `python-pptx` 时启用纯标准库 OOXML 降级，仍产出合法可编辑 PPTX、备注、图片与**原生表格**，并标记 `engine=fallback_ooxml`。
 
 6. **契约镜像、自检与诚实状态**（`scripts/result_io.py`、`scripts/review_report.py`）
    - 动态识别 `output_contract` 的 list/dict/schema/字符串形式，把每个键映射到结果或明确置 `null` 并写 `null_reasons`；扩充 deck/output_pptx/page_evidence/edit_log/quality_report/limitations 等别名。
+   - `contract_validation` 对嵌套 schema 的 `type`/`required` 做基础校验；类型不符或必填嵌套键缺失会写入 checks/exceptions 并将 complete 降为 partial。
    - 记录 `contract_fields` 的映射方式与类型；状态使用 `complete/partial/failed/running`，`outcome=success` 仅在 `complete` 时成立。
-   - 顶层显式暴露 `version_history`、`deck_diff`、`speaker_notes`、`ops`、`ops_unparsed`、`limitations`、`deck_consistency`、`claim_fidelity` 与 `review_report`。
-   - `review_report.py` 生成 advisory 质量报告（长 claim、空支撑页、未使用图表、未解析指令、proxy 渲染等），不冒充官方评分。
+   - 顶层显式暴露 `version_history`、`deck_diff`、`speaker_notes`、`ops`、`ops_unparsed`、`limitations`、`deck_consistency`、`claim_fidelity`、`contract_validation` 与 `review_report`。
+   - `review_report.py` 生成 advisory 质量报告；每个 flag 附具体 `fix`，`next_actions` 按 error/warning/info 排序，不冒充官方评分。
+   - 无模板主引擎 bare deck 增加克制的主题色竖条/标题线；fallback 同样保留标题、正文、页码与原生表格。
+   - 媒体路径白名单：authored figure/edited image 必须位于 input/work/source/template 根内；可信外部路径需显式 `PPT_ALLOW_EXTERNAL_FIGURES=1`。
 
 7. **Agent 编排模式**
-   - `prepare_authoring_packet.py` 输出紧凑 packet（任务约束、按 section 分组的真实 chunk、图表、schema 与硬规则）。
-   - Agent 可写更有叙事的 `slide-workorder.json`：压缩、换受众、翻译，但必须保留逐字 evidence quote；`validate_workorder.py` 在构建前检查证据、数字/方向/否定、表格与 figure 路径。
+   - `prepare_authoring_packet.py` 输出紧凑 packet（任务约束、按 section 分组的真实 chunk、图表、schema 与硬规则），支持 `--max-total-chars` 全局上限与任务关键词优先级；超限写 `packet_truncated`/`omitted_sections`。
+   - Agent 可写更有叙事的 `slide-workorder.json`：压缩、换受众、翻译，但必须保留逐字 evidence quote；`validate_workorder.py` 在构建前检查证据、数字/方向/否定、表格、`edited_claims` 与 figure 路径。
    - 这使 Skill 同时具备确定性基线与模型编排能力，而不是把“改写”交给不可核验的自由生成。
+
+8. **随包自测**
+   - `scripts/self_test.py` 覆盖编辑指令解析、标题/讲稿、claim 数字/方向、逐页数字、表格单元格、`edited_claims`、packet 上限和契约 schema；`--full` 额外运行合成 smoke。
+   - `smoke_test.py` 的合成图放入 input 根，验证媒体路径白名单与真实图插入。
 
 ### 文档与可复用性
 
 - `SKILL.md`：触发条件、硬规则、工作流、输入输出、失败处理、依赖降级与局限。
 - `README.md`：安装、快捷命令、目录结构、设计选择、回滚方式。
 - `references/`：证据与核验规则、模板与编辑规则、workorder schema、Agent authoring playbook、失败目录。
-- `examples/`：最小可运行示例与编辑操作示例，全部为合成文本并明确标注。
-- `CHANGELOG.md`、`LICENSE`：版本记录与 MIT 许可。
+- `examples/`：最小可运行示例、编辑操作示例与 `edited_claims` 示例，全部为合成文本并明确标注。
+- `CHANGELOG.md`、`LICENSE`：版本记录与 MIT 许可；`scripts/self_test.py` 随包提供本地回归入口。
 
 ## 好效果
 
@@ -113,24 +123,34 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 | PDF 真实页裁图 | 用 fake-PyMuPDF 本地夹具验证 `kind=page_crop`、caption 绑定与 PNG 写出；真实 PyMuPDF 未在本机安装 |
 | Authoring 工具 | `prepare_authoring_packet.py` 生成 1 文档/6 chunks packet；`validate_workorder.py` 对合法 workorder 通过、对捏造数字失败 |
 | 资源探测 | 合成 `environment/resources.yaml` 被识别并提取 renderer 候选 |
+| Poppler 页面裁图 | 无 PyMuPDF 的本机生成带 Figure caption 的 PDF，提取 `page_crop` / `pdftoppm_page_crop`（`Fig 1`），并成功绑定到生成的幻灯片；无 caption PDF 正确返回 0 |
+| DOCX 图片/caption | 合成 DOCX 嵌入图片，提取 `docx_image`、`Fig 1`、`¶2 image (Fig 1)`、caption 与尺寸 |
+| XLSX 无 openpyxl 回退 | 2 个 sheet、共享字符串、合并表头填充；`xlsx_xml_fallback`；pipeline 绑定 4×4 表并审计 8 个单元格 |
+| `edited_claims` 编辑语义校验 | 正确改写：claim fidelity 1/1、证据 1/1、deck_edited passed；把 18.5% 改为 19.5%：claim/numeric error、status partial；claim+bullets 保持正确 |
+| fallback 原生表格 | 强制 fallback 生成 4×4 原生 OOXML table，可被 python-pptx 打开；表格 16 单元格审计 0 问题 |
+| 契约 schema 校验 | 嵌套 `type`/`required` 正确值通过；错误 content_map 类型产生 `contract_type_mismatch` 并失败 |
+| 随包 `self_test.py` | 6 项 fast checks 全部通过；`--full` 额外运行 smoke 通过 |
 | `office-render` 图像输出分支（本地模拟） | 6 页 PNG 被识别为真实页面渲染；Pillow 汇编 6 页 PDF；`render_status=rendered`；警告记录 PDF 为页面图汇编 |
 
-补充：`review_report.py` 在最终 smoke 输出上生成 advisory 报告（无 error flag，仅 proxy 渲染 warning）；空白预览页与 renderer manifest 缺字体检查已接入，但本地无真实 Office manifest 可验证。
+补充：`review_report.py` 在最终 smoke 输出上生成 advisory 报告（无 error flag，仅 proxy 渲染 warning），每个 flag 均带 `fix`；空白预览页与 renderer manifest 缺字体检查已接入，但本地无真实 Office manifest 可验证。
 
 ### 诚实限制
 
 - **官方测评尚未运行**：按要求“完成之后先不要提交，先通知我”，当前未调用 `playground submit`，因此没有官方得分。上述数字仅为本地合成验证。
 - **官方数据集未取得**：任务元数据中有数据集引用，但本地 Wenyon 认证返回 401，未成功下载/检查该数据集；本提交不声称已经查看官方测试案例。
 - **本地无 Office 渲染器**：本机未安装 `soffice`/`libreoffice`/`office-renderer`，本地结果均为 `render_status=proxy_only`，因此保持 `partial`；一旦评测环境提供渲染器，代码会走真实 PDF/PNG 路径并重新判定状态。
-- **本地无真实 PyMuPDF**：PDF 页面裁图分支用 fake-PyMuPDF 夹具验证（caption 绑定、PNG 写出、locator），真实矢量 PDF 的裁图效果仍需在装有 PyMuPDF 的环境验证；嵌入位图与 `pdftotext` 路径已本地验证。
+- **本地无真实 PyMuPDF**：PDF 页面裁图分支用 fake-PyMuPDF 夹具验证（caption 绑定、PNG 写出、locator），同时实现了不依赖 PyMuPDF 的 Poppler 回退并在本机用带 caption 的合成 PDF 实测通过（`pdftoppm_page_crop`）；真实矢量 PDF 的裁图效果仍建议在装有 PyMuPDF 的环境复核；嵌入位图与 `pdftotext` 路径已本地验证。
+- **XLSX 公式/图表未覆盖**：无 openpyxl 时只读取缓存值/共享字符串/内联字符串与合并单元格；公式无缓存值、legacy `.xls`、图表和复杂样式需人工核验。
 - **advisory 报告不冒充分数**：`review_report.json` 只是启发式自检；本地没有与基础 Agent 的正式 A/B 对比，使用增益以平台实际测评为准。
-- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.2.0 提交包（35 个文件），仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接。
+- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.2.0 提交包（35 个文件）；当前本地为 0.3.0（37 个文件），待凭据可用后更新远端，仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接。
 - **未提交二进制**：提交包只含文本；运行产物 PPTX/PDF/PNG 只出现在 `/app/output`。
 
 ### 复现入口
 
 ```bash
 python submission/scripts/check_env.py
+
+python submission/scripts/self_test.py --full
 
 python submission/scripts/smoke_test.py --root /tmp/ppt-smoke
 ```

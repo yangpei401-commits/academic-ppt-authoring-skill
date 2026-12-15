@@ -139,7 +139,8 @@ def verify_evidence(workorder: dict[str, Any], source_index: dict[str, Any]) -> 
     total_ev = 0
     verified_ev = 0
 
-    for idx, s in enumerate(workorder.get("slides") or [], start=1):
+    for pos, s in enumerate(workorder.get("slides") or [], start=1):
+        idx = int(s.get("slide") or pos)
         slide_evidence: list[dict[str, Any]] = []
         optional = bool(s.get("evidence_optional") or s.get("role") in {"title", "sources"})
         for ev in s.get("evidence") or []:
@@ -293,7 +294,8 @@ def verify_claim_grounding(workorder: dict[str, Any]) -> dict[str, Any]:
     """
     issues: list[dict[str, Any]] = []
     checked = 0
-    for idx, s in enumerate(workorder.get("slides") or [], start=1):
+    for pos, s in enumerate(workorder.get("slides") or [], start=1):
+        idx = int(s.get("slide") or pos)
         claim = str(s.get("claim") or "")
         evidence = [e for e in (s.get("evidence") or []) if isinstance(e, dict)]
         if not claim.strip() or not evidence:
@@ -359,6 +361,82 @@ def verify_claim_grounding(workorder: dict[str, Any]) -> dict[str, Any]:
         "issues": issues,
         "note": "Evidence quotes stay verbatim; claims may be paraphrased/translated if numbers, direction and negation are preserved.",
     }
+
+
+def edited_claim_slides(workorder: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return slide-like checks for explicit edit-mode claim rewrites.
+
+    An edit workorder may carry ``edited_claims`` entries with the new claim
+    text and the verbatim source evidence that justifies it. They are checked
+    separately from the starting deck's untouched slides.
+    """
+    out: list[dict[str, Any]] = []
+    for pos, item in enumerate(workorder.get("edited_claims") or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        try:
+            slide_no = int(item.get("slide") or pos)
+        except Exception:
+            slide_no = pos
+        out.append({
+            "slide": slide_no,
+            "id": item.get("id") or f"S{slide_no}",
+            "role": item.get("role") or "edited_claim",
+            "title": item.get("title") or "",
+            "claim": item.get("claim") or "",
+            "bullets": item.get("bullets") or [],
+            "notes": item.get("notes") or "",
+            "evidence": item.get("evidence") or [],
+            "figure": None,
+            "table": None,
+            "evidence_optional": False,
+        })
+    return out
+
+
+def verify_edited_claim_consistency(snapshot: dict[str, Any], workorder: dict[str, Any]) -> dict[str, Any]:
+    """Confirm edited claims/bullets actually appear on the cited final slides."""
+    claims = workorder.get("edited_claims") or []
+    slides = (snapshot or {}).get("slides") or []
+    issues: list[dict[str, Any]] = []
+    checked = 0
+    for item in claims:
+        if not isinstance(item, dict):
+            continue
+        try:
+            slide_no = int(item.get("slide") or 0)
+        except Exception:
+            slide_no = 0
+        if slide_no < 1 or slide_no > len(slides):
+            issues.append({"type": "edited_claim_slide_missing", "slide": slide_no, "severity": "error"})
+            continue
+        actual = slides[slide_no - 1]
+        actual_text = str(actual.get("text") or "")
+        actual_notes = str(actual.get("notes") or "")
+        for field in ("claim", "bullets"):
+            values = [item.get("claim")] if field == "claim" else (item.get("bullets") or [])
+            for value in values:
+                if not value:
+                    continue
+                checked += 1
+                if not _norm_contains(actual_text, str(value)):
+                    issues.append({
+                        "type": f"edited_{field}_missing",
+                        "slide": slide_no,
+                        "field": field,
+                        "expected_excerpt": truncate_text(str(value), 110)[0],
+                        "severity": "error",
+                    })
+        if item.get("notes"):
+            checked += 1
+            if not _norm_contains(actual_notes, str(item.get("notes"))):
+                issues.append({
+                    "type": "edited_notes_missing",
+                    "slide": slide_no,
+                    "field": "notes",
+                    "severity": "warning",
+                })
+    return {"checked": checked, "issue_count": len(issues), "issues": issues, "passed": not any(i.get("severity") == "error" for i in issues)}
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +548,8 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
     issues: list[dict[str, Any]] = []
     checked = 0
     table_checked = 0
-    for idx, s in enumerate(workorder.get("slides") or [], start=1):
+    for pos, s in enumerate(workorder.get("slides") or [], start=1):
+        idx = int(s.get("slide") or pos)
         allowed = _slide_allowed_numbers(s, spec, source_index)
         content_fields: list[tuple[str, str]] = [
             ("title", str(s.get("title") or "")),

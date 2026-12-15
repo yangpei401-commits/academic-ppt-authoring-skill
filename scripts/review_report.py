@@ -81,12 +81,61 @@ def build_review_report(
     used_fig_slides = [s for s in slides if s.get("figure")]
     used_tables = [s for s in slides if s.get("table")]
     if figs and not used_fig_slides:
-        flags.append({"type": "figures_unused", "severity": "info", "message": f"{len(figs)} figure candidate(s) extracted but none bound to slides."})
+        first = figs[0]
+        flags.append({"type": "figures_unused", "severity": "info", "figure_id": first.get("id"), "caption_excerpt": (first.get("caption") or "")[:120], "message": f"{len(figs)} figure candidate(s) extracted but none bound to slides; first={first.get('id')} {first.get('label') or ''}".strip()})
     source_tables = source_index.get("tables") or []
     if source_tables and not used_tables:
         flags.append({"type": "tables_unused", "severity": "info", "message": f"{len(source_tables)} source table(s) available but none bound to slides."})
     if resources is not None and not resources.get("found"):
         flags.append({"type": "resources_yaml_not_found", "severity": "info", "message": "environment/resources.yaml was not found; renderer discovery used PATH/known paths."})
+
+    # Attach a concrete next action to every flag so the report is actionable.
+    def _fix_for(f: dict[str, Any]) -> str:
+        t = str(f.get("type") or "")
+        slide = f.get("slide")
+        if t in {"claim_too_long", "claim_long"}:
+            return f"Condense slide {slide} claim to <=230 chars (aim <=180) while keeping evidence.quote verbatim; move detail to bullets or notes."
+        if t == "content_slide_no_evidence":
+            return f"Add one verbatim evidence quote from source_index.json to slide {slide}; do not paraphrase the quote."
+        if t == "sparse_content_slide":
+            return f"Add one same-section support bullet or bind a real caption-matched figure/table to slide {slide}."
+        if t == "dense_actual_slide":
+            return f"Split or trim slide {slide} to <=1200 chars; move detail to speaker notes."
+        if t in {"missing_conclusion_role", "missing_background_role"}:
+            return "Revise the workorder role sequence so the deck has a clear background and conclusion slide."
+        if t == "unverified_evidence":
+            return "Replace missing quotes with exact substrings from source_index.json and correct their source_id/locator."
+        if t == "numeric_errors":
+            return "Remove or correct unsupported numbers; keep only values present in that slide's evidence/locators or table cells."
+        if t == "deck_plan_mismatch":
+            return "Rebuild from the validated workorder and inspect build_report warnings; check title/body shapes in the built PPTX."
+        if t == "structural_errors":
+            return "Inspect checks.structural.issues and fix slide count, titles, notes, placeholders or overflow."
+        if t == "render_not_real":
+            return "Install/point to LibreOffice or office-renderer; otherwise keep the honest proxy_only/partial result."
+        if t == "edit_ops_unparsed":
+            return "Convert the unparsed request into explicit structured ops or an edited_claims workorder with evidence quotes."
+        if t == "figures_unused":
+            first = f.get("figure_id") or (figs[0].get("id") if figs else "figure")
+            cap = (figs[0].get("caption") or "")[:90] if figs else ""
+            return f"Bind a real figure (candidate {first}{': ' + cap if cap else ''}) to a matching content slide, or leave it out if not relevant."
+        if t == "tables_unused":
+            first = source_tables[0].get("id") if source_tables else "table"
+            return f"If the narrative needs data, bind real source table {first} (rows copied verbatim); otherwise state why it is omitted."
+        if t == "resources_yaml_not_found":
+            return "If the harness provides environment/resources.yaml, place it under /input/environment/ so renderer discovery can use it."
+        return str(f.get("message") or "Review this flag against the evidence contract.")
+    for f in flags:
+        f["fix"] = _fix_for(f)
+    priority_actions: list[str] = []
+    for sev in ("error", "warning", "info"):
+        for f in flags:
+            if f.get("severity") == sev and f.get("fix") and f["fix"] not in priority_actions:
+                priority_actions.append(f["fix"])
+            if len(priority_actions) >= 8:
+                break
+        if len(priority_actions) >= 8:
+            break
 
     error_count = sum(1 for f in flags if f.get("severity") == "error")
     warning_count = sum(1 for f in flags if f.get("severity") == "warning")
@@ -116,7 +165,7 @@ def build_review_report(
         },
         "quality_flags": flags,
         "warnings": [f for f in ([x.get("message") for x in flags if x.get("severity") in {"error", "warning"}]) if f],
-        "next_actions": [
+        "next_actions": priority_actions or [
             "Resolve error flags first (evidence/numeric/deck consistency/structural).",
             "If claim_length or sparse_content_slide flags appear, author a concise workorder with verbatim evidence quotes or add same-section support bullets.",
             "If figures_unused/tables_unused appear, bind a real caption-matched figure or a small real source table; never invent a visual.",
@@ -142,6 +191,8 @@ def build_review_report(
         for f in flags:
             slide = f" slide {f['slide']}" if f.get("slide") else ""
             lines.append(f"- [{f.get('severity')}] `{f.get('type')}`{slide}: {f.get('message')}")
+            if f.get("fix"):
+                lines.append(f"  - Fix: {f.get('fix')}")
     else:
         lines.append("- No advisory flags.")
     lines += ["", "## Next actions", ""] + [f"- {a}" for a in report["next_actions"]] + [""]

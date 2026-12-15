@@ -27,6 +27,14 @@
 | `blank_preview_page:N` | `checks.render.warnings` | Rendered page is nearly blank; inspect layout. |
 | `renderer_manifest_missing_fonts` | `checks.render.warnings` | Renderer reported missing fonts; check visual substitution. |
 | `resources_yaml_not_found` | `checks.resources.warnings` | `environment/resources.yaml` absent; PATH/known renderer discovery used. |
+| `figure_path_outside_allowed_roots` | validation/build warnings | Authored figure path escapes input/work/source roots; move it under an allowed root or set `PPT_ALLOW_EXTERNAL_FIGURES=1` only for a trusted caller. |
+| `xlsx_xml_fallback` / `xlsx_multiple_sheets` / `xlsx_merged_cells_filled` | `source_index.documents.warnings` | openpyxl unavailable or failed; OOXML XML fallback used; multiple sheets were extracted as separate tables; merged-cell values were filled from the top-left cell. |
+| `docx_image_unsupported` / `docx_image_extraction_failed` | `source_index.warnings` | DOCX media is EMF/WMF or malformed; no image inserted. |
+| `pdftoppm_page_crop` / `poppler_page_crop_failed` | `figure_index` / warnings | Poppler fallback used or failed; check `pdftotext`/`pdftoppm`/Pillow availability. |
+| `edited_claim_bullets_missing` / `edited_claim_missing` | `checks.deck_consistency` | `edited_claims` op did not land in final PPTX; inspect op results/build engine. |
+| `edited_claims_verify_exception` | `checks.evidence.issues` | `edited_claims` validation crashed; inspect workorder shape and logs. |
+| `contract_validation_failed` | `checks.contract_validation` / `partial_reasons` | Mirrored output_contract value type or nested required key mismatches the schema; inspect issue paths. |
+| `contract_required_key_missing` / `contract_type_mismatch` | `checks.contract_validation.issues` | Contract mapping produced a missing/wrong-typed value. |
 | `slide_count_mismatch` | `checks.structural.issues` | Deck count differs from exact requested count. |
 | `missing_speaker_notes` | `checks.structural.issues` | A slide lacks notes; add notes in workorder. |
 | `unresolved_placeholder_text` | `checks.structural.issues` | Text contains "Click to add", "Lorem ipsum", "TODO", "TBD". |

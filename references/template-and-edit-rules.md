@@ -44,7 +44,7 @@ Supported operations:
 
 A `slide` value may be a list like `[2,3]` (or a natural-language range like "slides 2-4") for range-safe content ops; structural ops (`delete_slide`, `move_slide`, `duplicate_slide`) require a single slide. `replace_text` with `"scope": "all"` applies across the whole deck.
 
-Natural-language semantic requests (compress/expand, audience change, translation) cannot be safely invented by regex. Use the authoring workflow: `prepare_authoring_packet.py` -> Agent writes concise claims/bullets with verbatim evidence quotes -> `validate_workorder.py` -> `run_pipeline.py`; or use `set_claim` with explicit evidence metadata for targeted edits.
+Natural-language semantic requests (compress/expand, audience change, translation) cannot be safely invented by regex. Use the authoring workflow: `prepare_authoring_packet.py` -> Agent writes concise claims/bullets with verbatim evidence quotes -> `validate_workorder.py` -> `run_pipeline.py`; or use `set_claim` with explicit evidence metadata for targeted edits. For multiple edit-mode rewrites, an `edited_claims` list is converted to `set_bullets`/`set_claim`/`set_title`/`set_notes` and verified against the final deck.
 
 ## Diff
 

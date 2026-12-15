@@ -28,7 +28,7 @@ export OFFICE_RENDERER_CMD="office-renderer --input {input} --outdir {outdir}"
 
 Without a renderer, the output has clearly labelled Pillow layout-proxy previews, `render_status=proxy_only`, and `status=partial`; no PDF is claimed. `office-render`-style commands that return page images are accepted; when Pillow is available the Skill assembles `presentation.pdf` from those real rendered page images and records `pdf_assembled_from_real_office_rendered_images`.
 
-Runtime budgets can be capped with `PPT_OCR_BUDGET_SEC` (default 180) and `PPT_RENDER_BUDGET_SEC` (default 300), keeping the pipeline inside a 900-second harness budget even if a tool stalls. If `environment/resources.yaml` is present, its renderer hints are recorded in `resources_detected.json` and used before PATH discovery.
+Runtime budgets can be capped with `PPT_OCR_BUDGET_SEC` (default 180) and `PPT_RENDER_BUDGET_SEC` (default 300), keeping the pipeline inside a 900-second harness budget even if a tool stalls. If `environment/resources.yaml` is present, its renderer hints are recorded in `resources_detected.json` and used before PATH discovery. Authored figure paths must resolve under the input/work/source roots; set `PPT_ALLOW_EXTERNAL_FIGURES=1` only when a trusted caller intentionally supplies an external path.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workor
 python scripts/review_report.py --output /app/output
 ```
 
-The evidence quote must remain verbatim; authored claims may be concise paraphrases/translations if numbers, direction and negation stay faithful.
+The evidence quote must remain verbatim; authored claims may be concise paraphrases/translations if numbers, direction and negation stay faithful. A workorder can also carry `edited_claims` entries (new claim/bullets/notes + verbatim evidence) for edit-mode semantic rewrites; they are converted to ops and rechecked after build. Use `--max-total-chars` (default 30000) on the packet command to keep long PDFs within the model context budget; truncation is reported in `packet_truncated` / `omitted_sections`.
 
 ## Directory layout
 
@@ -94,6 +94,7 @@ submission/
 │   ├── review_report.py
 │   ├── rollback.py               # restore a version snapshot
 │   ├── check_env.py              # dependency report
+│   ├── self_test.py              # shipped self-contained regression checks
 │   └── smoke_test.py             # synthetic local end-to-end test
 ├── references/
 │   ├── evidence-and-verification.md
@@ -107,7 +108,8 @@ submission/
     ├── minimal_task.md
     ├── minimal_source.md
     ├── minimal_workorder.json
-    └── edit_ops_example.json
+    ├── edit_ops_example.json
+    └── edited_claims_example.json
 ```
 
 ## What it reads
@@ -135,7 +137,9 @@ submission/
 - **Evidence-first, controlled paraphrase allowed:** evidence quotes are always verbatim source sentences; slide claims/bullets may be shortened, paraphrased, translated or audience-adapted by an Agent, while numeric, direction and negation fidelity are verified. The deterministic planner remains extractive by default.
 - **Content contract:** each slide's numbers are checked only against its own evidence quotes/locators and metadata; table cells are checked against real source table cells; actual built PPTX text is compared back to the plan.
 - **Doc-type adaptation:** review/survey and theory papers get different slide-role sequences from empirical papers; titles avoid journal headers and figure captions.
-- **Real figures only:** embedded/input images reveal captions and locators; vector/multi-panel figures can be saved as clearly labelled real PDF page crops (`kind=page_crop`), never redrawn.
+- **Real figures only:** embedded/input images reveal captions and locators; vector/multi-panel figures are saved as clearly labelled real PDF page crops (`kind=page_crop`) with PyMuPDF when available and a Poppler-only fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow) otherwise; DOCX embedded images are mapped to nearby captions. Never redrawn.
+- **Schema-aware contract:** `result.json` mirrors every contract key, validates nested required keys/basic types in `contract_validation`, and never silently drops unanswerable fields.
+- **Actionable self-review:** `review_report.json` flags carry a specific `fix` string and `next_actions`, while remaining advisory rather than an official score.
 - **Runtime discipline:** OCR and renderer attempts have total time budgets; `resources.yaml` hints are discovered when available; OCR/renderer gaps stay explicit.
 - **Semantic edit ops:** in addition to titles/bullets/notes/images/slides, edits support `set_claim`, `delete_bullet`, `compress_slide`, multi-slide ranges and whole-deck replacement; ambiguous clauses remain in `ops_unparsed`.
 - **Layout inheritance:** generate mode opens the provided template, removes only example slides, and keeps masters/layouts/theme unchanged. Integrity is checked at the XML-part hash level.
@@ -152,7 +156,7 @@ The included synthetic test is self-contained and does not use any official benc
 python scripts/smoke_test.py --root /tmp/ppt-smoke
 ```
 
-It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. Additional local regression scripts test strict per-slide numeric audit, table-cell auditing, claim paraphrase/rejection, PDF page crops (fake-PyMuPDF fixture), doc-type role sequences, authoring validation, new edit ops in both engines and resource discovery. See `SUBMISSION.md` for local test results and limitations.
+It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. The shipped `scripts/self_test.py` adds fast checks for edit-op parsing, claim-informed titles/notes, claim numeric/direction fidelity, per-slide numeric audit, table-cell audit, `edited_claims`, packet caps and contract-schema validation; `python scripts/self_test.py --full` also runs the synthetic smoke test. See `SUBMISSION.md` for local test results and limitations.
 
 ## Rollback
 
@@ -165,7 +169,7 @@ python scripts/rollback.py \
 
 ## Limits
 
-- OCR and PDF table/layout extraction depend on the host tools and source quality; vector figure page crops need PyMuPDF, otherwise embedded-raster extraction remains.
+- OCR and PDF table/layout extraction depend on the host tools and source quality; vector figure page crops use PyMuPDF or the Poppler fallback (`pdftotext`/`pdftoppm` + Pillow), otherwise embedded-raster extraction remains. XLSX extraction uses openpyxl when installed and a native OOXML XML fallback (shared/inline strings, multiple sheets, merged headers) otherwise.
 - The deterministic planner is a conservative baseline; authoring a better `slide-workorder.json` via `authoring_packet.json` and rerunning is the intended way to improve narrative/audience/language quality without relaxing evidence checks.
 - The advisory review report is heuristic and may flag false positives; official scoring happens only on the platform.
 - No new statistics or plots are invented. Only supplied results and real images/tables/page crops are used.

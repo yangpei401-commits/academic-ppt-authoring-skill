@@ -22,7 +22,7 @@ Do not use this Skill to invent results, redraw data without a source, or fabric
 ## Hard rules
 
 1. Read `/input` first. Treat `case.json`, `task.md`, the actual papers/materials, the template and any starting deck as source of truth.
-2. Never invent a quote, number, figure, citation or benchmark score. `evidence.quote` is always a verbatim source sentence; the on-slide `claim`/bullets may be shortened, paraphrased, translated or audience-adapted only if numbers, units, named entities, direction and negation stay faithful to that quote. Figure files come from real embedded/input images or clearly labelled real PDF page crops.
+2. Never invent a quote, number, figure, citation or benchmark score. `evidence.quote` is always a verbatim source sentence; the on-slide `claim`/bullets may be shortened, paraphrased, translated or audience-adapted only if numbers, units, named entities, direction and negation stay faithful to that quote. Figure files come from real embedded/input images, DOCX media, or clearly labelled real PDF page crops (PyMuPDF or Poppler fallback).
 3. Preserve the template master/layouts/theme in generate mode, and preserve the starting deck structure in edit mode except for requested edits.
 4. Output an editable `.pptx`. Do not ship slide screenshots as the editable source.
 5. If no Office renderer is available, never claim a real PDF render. Report `render_status=proxy_only` or `render_unavailable` and label proxy images.
@@ -39,7 +39,7 @@ The pipeline auto-discovers these under `/input` (and accepts overrides):
 | `case.json` | case id, task, constraints, `output_contract`, template/deck paths, optional structured ops |
 | `task.md` | natural-language instructions, slide count, audience, language, edit requests |
 | `*.pdf`, `*.docx`, `*.md`, `*.txt`, `*.csv`, `*.xlsx`, `*.json` | real scientific materials |
-| `*.png`, `*.jpg`, `*.tiff`, `*.svg` | real figure candidates; embedded/input images and real PDF page crops are insertable |
+| `*.png`, `*.jpg`, `*.tiff`, `*.svg` | real figure candidates; embedded/input images, DOCX media and real PDF page crops are insertable |
 | `*.pptx` | target template (generate) or starting deck (edit), classified by filename/fields/task |
 
 Edit mode may supply a natural-language request in `task.md` and/or structured `ops` in `case.json`.
@@ -62,7 +62,7 @@ Useful options:
 python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
 
 # Agent authoring workflow: packet -> edit slide-workorder.json -> validate -> build
-python scripts/prepare_authoring_packet.py --input /input --work /app/work
+python scripts/prepare_authoring_packet.py --input /input --work /app/work --max-total-chars 30000
 python scripts/validate_workorder.py --workorder /app/work/slide-workorder.json --source-index /app/work/source_index.json --spec /app/work/case_contract.json
 python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
 
@@ -81,10 +81,10 @@ The pipeline is deterministic and uses no model calls, so it stays within a stri
 ## Pipeline stages
 
 1. Load `case.json` + `task.md`; discover template/starting deck, output contract and optional `environment/resources.yaml` renderer hints.
-2. Extract page/chunk-level text from PDF/DOCX/TXT/MD/CSV/XLSX/JSON and real figure candidates (embedded images plus labelled PDF page crops for vector/multi-panel figures); apply OCR/render time budgets.
-3. Build or accept `slide-workorder.json`: slide roles adapted to empirical/review/theory documents, titles, claims, support bullets, evidence quotes/locators, figures, optional table, notes.
-4. Build editable PPTX with `python-pptx` (primary) or standard-library OOXML fallback (only if `python-pptx` is unavailable).
-5. Verify evidence quotes against actual chunks; verify claim numeric/direction/negation fidelity; audit numbers per slide and table cells; check actual PPTX text/notes against the plan; run structural checks.
+2. Extract page/chunk-level text from PDF/DOCX/TXT/MD/CSV/XLSX/JSON and real figure candidates (embedded/input images, DOCX media, PyMuPDF or Poppler PDF page crops for vector/multi-panel figures); apply OCR/render time budgets; XLSX supports openpyxl and a standard-library OOXML fallback.
+3. Build or accept `slide-workorder.json`: slide roles adapted to empirical/review/theory documents, claim-informed titles, claims, support bullets, evidence quotes/locators, figures, optional table, notes.
+4. Build editable PPTX with `python-pptx` (primary) or standard-library OOXML fallback (only if `python-pptx` is unavailable; fallback now emits native tables).
+5. Verify evidence quotes against actual chunks; verify claim numeric/direction/negation fidelity (including explicit edit-mode `edited_claims`); audit numbers per slide and table cells; check actual PPTX text/notes against the plan; run structural checks.
 6. Write a provisional `result.json` immediately after the deck exists, then render/export, diff, versions, review report and final checks.
 7. Write final `result.json`, `content_map.json`, `checks.json`, `deck_diff.json`, `deck_consistency.json`, `review_report.*`, `changes.md`, `version_history.json`, `speaker_notes.*`, `plan.json`, `source_index.json` and `run_log.md` under `/app/output`.
 
@@ -96,7 +96,7 @@ The pipeline is deterministic and uses no model calls, so it stays within a stri
 | `presentation.pdf` / `preview-XX.png` | real Office/PDF render when a renderer exists |
 | `layout_proxy_XX.png` / previews | clearly labelled Pillow layout proxies when no renderer exists |
 | `content_map.json` | per-slide claim, evidence quote, source locator, verification flags |
-| `checks.json` | evidence, claim fidelity, numeric/table audit, deck consistency, structural, render and template integrity |
+| `checks.json` | evidence, claim fidelity, numeric/table audit, deck consistency, contract validation, structural, render and template integrity |
 | `deck_consistency.json` | planned title/claim/bullets/notes vs actual built deck text |
 | `review_report.json` / `review_report.md` | advisory quality flags and next actions (not an official score) |
 | `result.json` | contract-facing result, status, paths, exceptions, limitations, version/diff/notes/ops |
@@ -181,6 +181,19 @@ Supported ops: `set_title`, `set_subtitle`, `set_claim`, `replace_text`, `set_bu
 
 `slide` may be a range/list for content ops (for example `"slide": [2,3]` or `"slides": "2-4"` in natural language). `replace_text` accepts `"scope": "all"` for the whole deck. For semantic rewriting (compress/expand, audience change, translation), let the Agent author concise `claim`/`bullets` in `slide-workorder.json` while keeping `evidence.quote` verbatim; then run `validate_workorder.py` before building.
 
+Edit mode can also carry `edited_claims` (new claim/bullets/notes + verbatim evidence for specific slides). The pipeline converts them to `set_bullets`/`set_claim`/`set_title`/`set_notes` ops and verifies the result with the same evidence, claim-fidelity, numeric and deck-consistency checks:
+
+```json
+{
+  "mode": "edit",
+  "edited_claims": [
+    {"slide": 4, "claim": "Structured condition: +18.5% vs +7.2% control.",
+     "evidence": [{"source_id": "source_note", "locator": "¶4 §Results", "quote": "exact source sentence", "role": "claim"}],
+     "notes": "Edited claim verified against the quote."}
+  ]
+}
+```
+
 Optional figure object on a slide:
 
 ```json
@@ -212,7 +225,7 @@ The builder only inserts figures/tables supplied by real materials. Unmatched fi
 ## Editing behavior
 
 - Natural-language edit parsing covers common numbered instructions such as "slide 2 title to ...", "replace A with B on slide 3", "replace A with B on all slides", "delete slide 6", "move slide 4 to 2", "compress slide 2 to 2 bullets", "delete bullet 2 on slide 3", "set the claim on slide 4 to ...", "add notes to slide 5".
-- Use `set_claim` + evidence metadata or an Agent-authored workorder when the request changes audience, language or framing; the verifier checks numbers, direction and negation against the verbatim quote.
+- Use `set_claim` + evidence metadata or an Agent-authored workorder when the request changes audience, language or framing; the verifier checks numbers, direction and negation against the verbatim quote. For edit-mode rewrites across slides, prefer `edited_claims` so validation runs on the final deck. Figure paths in authored workorders are restricted to input/work/source roots (`PPT_ALLOW_EXTERNAL_FIGURES=1` overrides only for trusted callers).
 - Ambiguous or non-matching clauses are returned in `ops_unparsed` and reported; they are not silently guessed.
 - Edit mode copies the starting deck first, changes only the requested shapes/slides, writes a before/after diff and version history, and never overwrites the input.
 - Rollback is available via:
@@ -238,7 +251,7 @@ If an essential input or requirement is missing, the pipeline still writes a val
 
 ## Dependency fallback
 
-Primary path: `python-pptx` + `lxml` + Pillow. If `python-pptx` cannot be imported, `fallback_pptx.py` builds/edits real OOXML slides from a text-only base package in `assets/bare_pptx_parts.json`; it preserves template master/layout/theme parts, writes notes, images and common edit operations. The fallback is a degradation, marked in `build_report.json` (`engine=fallback_ooxml`), and does not fabricate a render.
+Primary path: `python-pptx` + `lxml` + Pillow. If `python-pptx` cannot be imported, `fallback_pptx.py` builds/edits real OOXML slides from a text-only base package in `assets/bare_pptx_parts.json`; it preserves template master/layout/theme parts, writes notes, images, native tables and common edit operations. The fallback is a degradation, marked in `build_report.json` (`engine=fallback_ooxml`), and does not fabricate a render.
 
 ## Failure handling
 
@@ -256,7 +269,9 @@ Common messages:
 ## Scope limits
 
 - OCR quality depends on Tesseract and scan quality; OCR has a total time budget and may stop early (`ocr_budget_exhausted`); low-confidence OCR must be treated as uncertain.
-- PDF two-column/table extraction can be imperfect; page-crop figures are labelled real crops, not redrawn visuals; verify page locators and table cells against the original.
-- The deterministic planner is a conservative baseline; doc-type adaptation and diversity scoring are heuristic. For a better narrative, audience or translation, author `slide-workorder.json` from `authoring_packet.json` and validate it.
+- PDF two-column/table extraction can be imperfect; page-crop figures are labelled real crops (PyMuPDF or Poppler fallback), not redrawn visuals; verify page locators and table cells against the original. DOCX images depend on standard `word/media` parts; legacy EMF/WMF images are not inserted.
+- XLSX values come from cached cell values; formulas without cached values, legacy `.xls`, exotic merged layouts or charts may need manual verification. XLSX fallback reports `xlsx_xml_fallback`/`xlsx_multiple_sheets`.
+- The deterministic planner is a conservative baseline; titles/notes are heuristic. For a better narrative, audience or translation, author `slide-workorder.json` from `authoring_packet.json` and validate it.
 - This Skill does not calculate new statistics or create new plots from raw data. It presents supplied results and real figures only.
-- The review report is advisory and cannot predict the official score; no local run substitutes for the platform evaluation.
+- The review report is advisory and cannot predict the official score; `contract_validation` checks basic nested schema/type conformance, not arbitrary JSON Schema keywords. No local run substitutes for the platform evaluation.
+- `python scripts/self_test.py` (fast) and `--full` (also runs the synthetic smoke test) are the shipped local regression entry points.
