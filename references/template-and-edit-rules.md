@@ -1,0 +1,63 @@
+# Template, edit, diff and version rules
+
+## Generate mode
+
+1. Open the provided `.pptx` template with `python-pptx` (or the standard-library fallback).
+2. Record hashes of `ppt/slideMasters/`, `ppt/slideLayouts/` and `ppt/theme/` XML parts.
+3. Delete only the template's example slides and their relationships. Do not delete or rewrite masters, layouts or themes.
+4. Add slides using the template's layouts chosen by role (`title`, `content`, `figure`, `table`).
+5. Populate title/body placeholders where available; explicit text boxes only when the layout lacks them.
+6. Add real figures, real tables, evidence markers, slide numbers, optional footer and speaker notes.
+7. Recompute package hashes and compare. A notes-master theme added by `python-pptx` (for example `ppt/theme/theme2.xml`) is allowed; changed/removed original parts or added master/layout parts mark template integrity as changed.
+
+If no template is supplied, a bare 16:9 deck is created and `template_missing_using_bare_16x9_deck` is recorded; template inheritance is reported as unverified.
+
+## Edit mode
+
+- Copy the starting deck to `output/presentation.pptx`; never overwrite the input.
+- Normalize structured ops (`case.json` `ops`/`edit_ops`/`operations`/`edits`) and conservatively parse numbered natural-language clauses from `task.md`.
+- Execute only recognized operations. Keep unparsed clauses in `ops_unparsed` and report them in `result.json` and `changes.md`.
+- Preserve unrelated shapes, text, layout, notes and images.
+- After edits, snapshot the deck and compare with the pre-edit snapshot.
+
+Supported operations:
+
+| op | Fields | Effect |
+|---|---|---|
+| `set_title` | `slide`, `text` | Replace title text, keeping the title shape |
+| `set_subtitle` | `slide`, `text` | Replace subtitle placeholder text |
+| `replace_text` | `slide`, `find`, `replace`, optional `case_insensitive` | Replace within existing paragraphs, preserving first-run formatting |
+| `set_bullets` | `slide`, `bullets` | Replace body paragraph list with bullets |
+| `append_bullets` | `slide`, `bullets` | Append bullet paragraphs to the body shape |
+| `set_notes` | `slide`, `text` | Replace speaker notes |
+| `add_notes` | `slide`, `text` | Append to existing speaker notes |
+| `delete_slide` | `slide` | Remove slide from presentation, drop its relationship/parts |
+| `move_slide` | `slide`, `to` | Move a slide to a new 1-based position |
+| `duplicate_slide` | `slide`, optional `to` | Duplicate slide and its notes; insert after source by default |
+| `insert_slide` | `after`/`to`/`slide`, `title`, `claim`, `bullets`, `notes`, optional `figure` | Insert a new slide |
+| `replace_image` | `slide`, `path` | Replace the first picture on the slide and aspect-fit the frame |
+
+## Diff
+
+`snapshot_deck()` records per-slide `title`, joined text, notes, image hashes, XML hash and content signature. Matching order:
+
+1. identical XML hash,
+2. identical content signature,
+3. same non-empty title,
+4. same position (title/body-only modification).
+
+`deck_diff.json` reports per-current-slide status `unchanged|modified|moved|added`, matched before-slide number, changed fields, before/after summaries, plus `removed_slides` and a summary count.
+
+## Versions and rollback
+
+- Generate mode writes `v001_final.pptx`.
+- Edit mode writes `v001_start.pptx` (starting deck) and `v002_final.pptx`.
+- `version_history.json` stores each version's id, path, parent, reason, slide count, SHA-256 and creation time.
+- `rollback.py` copies the selected version to `--target`, verifies the SHA-256 and appends a line to `run_log.md` when available.
+
+```bash
+python scripts/rollback.py \
+  --version-history /app/output/version_history.json \
+  --version v001_start \
+  --target /app/output/restored.pptx
+```
