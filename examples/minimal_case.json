@@ -1,0 +1,15 @@
+{
+  "case_id": "illustrative-example-001",
+  "task": "Create exactly 3 slides in English from minimal_source.md. Keep every number verbatim and do not invent content. This is an illustrative example, not an official benchmark case.",
+  "language": "en",
+  "slide_count": 3,
+  "slide_count_exact": true,
+  "output_contract": {
+    "status": "string",
+    "editable_source": "path to editable pptx",
+    "export_artifact": "path to exported pdf",
+    "content_map": "path to content map json",
+    "compliance_checks": "object",
+    "exceptions": "list of strings"
+  }
+}
