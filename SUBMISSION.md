@@ -124,7 +124,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 - **本地无 Office 渲染器**：本机未安装 `soffice`/`libreoffice`/`office-renderer`，本地结果均为 `render_status=proxy_only`，因此保持 `partial`；一旦评测环境提供渲染器，代码会走真实 PDF/PNG 路径并重新判定状态。
 - **本地无真实 PyMuPDF**：PDF 页面裁图分支用 fake-PyMuPDF 夹具验证（caption 绑定、PNG 写出、locator），真实矢量 PDF 的裁图效果仍需在装有 PyMuPDF 的环境验证；嵌入位图与 `pdftotext` 路径已本地验证。
 - **advisory 报告不冒充分数**：`review_report.json` 只是启发式自检；本地没有与基础 Agent 的正式 A/B 对比，使用增益以平台实际测评为准。
-- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。仓库已创建，根目录对应提交包根目录，`GITHUB_URL.txt` 第一行写入该链接；旧 token 因在对话中暴露已删除本地副本，当前 0.2.0 优化版尚待用新 token 同步（同步前仓库为 0.1.0 基线版）。
+- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.2.0 提交包（35 个文件），仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接。
 - **未提交二进制**：提交包只含文本；运行产物 PPTX/PDF/PNG 只出现在 `/app/output`。
 
 ### 复现入口
