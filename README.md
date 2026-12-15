@@ -59,6 +59,7 @@ submission/
 ├── SKILL.md                      # Skill instructions and hard rules
 ├── README.md                     # This file
 ├── SUBMISSION.md                 # Challenge narrative (好任务/好作品/好效果)
+├── GITHUB_URL.txt                # Public repository URL (first line)
 ├── requirements.txt
 ├── assets/
 │   └── bare_pptx_parts.json      # text-only base OOXML package (fallback)
