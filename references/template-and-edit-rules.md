@@ -10,7 +10,7 @@
 6. Add real figures, real tables, evidence markers, slide numbers, optional footer and speaker notes.
 7. Recompute package hashes and compare. A notes-master theme added by `python-pptx` (for example `ppt/theme/theme2.xml`) is allowed; changed/removed original parts or added master/layout parts mark template integrity as changed.
 
-If no template is supplied, a bare 16:9 deck is created and `template_missing_using_bare_16x9_deck` is recorded; template inheritance is reported as unverified.
+If no template is supplied and the task/case does not request one, a bare 16:9 deck is valid; `template_missing_using_bare_16x9_deck` may be logged as build provenance but is not treated as a missing requirement. If a template is requested but absent, the same warning is recorded and `partial_reasons` includes `template_missing` / `template_missing_fallback`; template inheritance is reported as unverified.
 
 ## Edit mode
 

@@ -273,6 +273,66 @@ _GENERIC_SECTION_RE = re.compile(
 )
 
 
+_SUPPORT_STOP = {
+    "this", "that", "these", "those", "with", "from", "have", "been", "were", "their", "there",
+    "which", "while", "into", "also", "only", "more", "than", "each", "such", "using", "used",
+    "slides", "slide", "paper", "study", "demonstration", "synthetic", "example", "presentation",
+    "every", "often", "make", "whether", "other", "where", "when", "then", "they", "them",
+    "will", "would", "could", "should", "about", "after", "before", "between", "through",
+}
+
+
+def _support_relevant(main: dict[str, Any], cand: dict[str, Any]) -> bool:
+    """Reject adjacent-section support sentences that do not share the slide's topic."""
+    if cand.get("chunk_id") == main.get("chunk_id"):
+        return True
+    if main.get("section") and cand.get("section") == main.get("section"):
+        return True
+    cand_sec = str(cand.get("section") or "").lower()
+    main_sec = str(main.get("section") or "").lower()
+    if cand_sec in {"abstract", "summary", "摘要"} and main_sec not in {"abstract", "summary", "摘要"}:
+        return False
+    main_tokens = {w for w in re.findall(r"[a-z]{4,}", str(main.get("text") or "").lower()) if w not in _SUPPORT_STOP}
+    cand_tokens = {w for w in re.findall(r"[a-z]{4,}", str(cand.get("text") or "").lower()) if w not in _SUPPORT_STOP}
+    if main_tokens and cand_tokens and len(main_tokens & cand_tokens) >= 2:
+        return True
+    # Chinese support: a shared 2-char content term is enough evidence of topic continuity.
+    main_cjk_text = str(main.get("text") or "")
+    cand_cjk_text = str(cand.get("text") or "")
+    main_cjk = {main_cjk_text[i:i + 2] for i in range(len(main_cjk_text) - 1) if re.match(r"[\u4e00-\u9fff]{2}", main_cjk_text[i:i + 2])}
+    cand_cjk = {cand_cjk_text[i:i + 2] for i in range(len(cand_cjk_text) - 1) if re.match(r"[\u4e00-\u9fff]{2}", cand_cjk_text[i:i + 2])}
+    return bool(main_cjk & cand_cjk)
+
+
+def _trim_title_tail(text: str, is_zh: bool) -> str:
+    """Prefer a complete short clause over a mid-phrase character cut."""
+    t = text.strip(" .,:;，。；：")
+    if len(t) <= 36:
+        return t
+    if is_zh:
+        for sep in ("，", "；", ";", "："):
+            if sep in t:
+                head = t.split(sep, 1)[0].strip()
+                if len(head) >= 12:
+                    return head
+        return t
+    # Drop a trailing relative clause / prepositional tail when the leading
+    # clause can stand alone as a slide title.
+    patterns = [
+        r"\s+(?:that|which|who)\s+",
+        r"\s+(?:whereas|while|but|although|however)\s+",
+        r"\s+(?:compared with|compared to|versus|vs\.?)\s+",
+        r"\s+(?:in|within|for|with|among|across|from|by|to|on|at|of)\s+",
+    ]
+    for pat in patterns:
+        parts = re.split(pat, t, maxsplit=1, flags=re.I)
+        if len(parts) == 2:
+            head = parts[0].strip(" ,;:-—–")
+            if len(head) >= 18:
+                return head
+    return t
+
+
 def _content_title(role: str, fallback: str, claim: str, section: str, language: str, index: int) -> str:
     """Derive a short, claim-informed title instead of 'Key finding 1'."""
     sec = normalize_ws(section or "")
@@ -286,9 +346,13 @@ def _content_title(role: str, fallback: str, claim: str, section: str, language:
     is_zh = bool(re.search(r"[\u4e00-\u9fff]", text))
     if is_zh:
         text = re.sub(r"^(?:结果表明|研究发现|研究表明|本研究表明|结果显示|我们发现|总之|综上(?:所述)?)[，,：:]*", "", text)
-        for sep in ("。", "；", ";", "，", ","):
+        text = re.split(r"[。；;]", text, maxsplit=1)[0]
+        for sep in ("，", ","):
             if sep in text:
-                text = text.split(sep, 1)[0]
+                head = text.split(sep, 1)[0].strip()
+                if len(head) >= 12:
+                    text = head
+                    break
         text = text.strip(" .。；;：:")
         max_len = 34
     else:
@@ -300,9 +364,10 @@ def _content_title(role: str, fallback: str, claim: str, section: str, language:
         text = re.split(r"[,;:.]\s+|\s+(?:whereas|while|but|although|however|compared with|compared to|versus|vs\.?)\s+", text, maxsplit=1)[0].strip()
         text = re.sub(r"\s+by\s+[-+]?\d+(?:\.\d+)?\s*%?$", "", text, flags=re.I)
         text = re.sub(r"^(?:The|This|These|Our|We)\s+", "", text, flags=re.I).strip(" .,:;")
-        max_len = 68
+        text = _trim_title_tail(text, False)
+        max_len = 74
     if len(text) > max_len:
-        cut = text[:max_len + 1]
+        cut = text[:max_len]
         if not is_zh and " " in cut:
             cut = cut.rsplit(" ", 1)[0]
         text = cut.rstrip(" ,;:-—–").strip()
@@ -665,7 +730,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             same_chunk.sort(key=lambda c: abs(c["sentence_index"] - main["sentence_index"]))
             same_section = [c for c in candidates if main.get("section") and c.get("section") == main.get("section") and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"]]
             same_section.sort(key=lambda c: -c["score"])
-            adjacent = [c for c in candidates if c.get("source_id") == main.get("source_id") and abs(int(c.get("chunk_order", 0)) - int(main.get("chunk_order", 0))) <= 1 and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"]]
+            adjacent = [c for c in candidates if c.get("source_id") == main.get("source_id") and abs(int(c.get("chunk_order", 0)) - int(main.get("chunk_order", 0))) <= 1 and c["hash"] not in used and c["hash"] != main["hash"] and c["chunk_id"] != main["chunk_id"] and _support_relevant(main, c)]
             adjacent.sort(key=lambda c: (abs(int(c.get("chunk_order", 0)) - int(main.get("chunk_order", 0))), -c["score"]))
             for c in same_chunk + same_section + adjacent:
                 if len(supports) >= 2:

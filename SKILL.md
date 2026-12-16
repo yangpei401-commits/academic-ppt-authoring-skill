@@ -1,5 +1,5 @@
 ---
-name: academic-ppt-authoring
+name: weekly-skill
 description: Generate or edit evidence-traceable academic presentations from real papers, notes, data tables, templates, or an existing starting deck. Use when the task asks for academic slides, paper-to-deck summaries, template-based PPTX output, per-slide evidence mapping, speaker notes, versioned edits, or slide-level diffs. Supports controlled paraphrase/translation with verbatim evidence quotes and numeric/polarity checks. Produces an editable PPTX, honest PDF/PNG exports when a renderer exists, and a structured result.json.
 ---
 
@@ -18,6 +18,16 @@ Typical triggers:
 - Run in a constrained agent sandbox with only `/input`, `/app/work`, `/app/output`.
 
 Do not use this Skill to invent results, redraw data without a source, or fabricate paper citations.
+
+## When not to use
+
+- The task has no real source material and expects invented findings, numbers, citations or placeholder data.
+- The task is only general visual design, animation, or a from-scratch illustration with no source grounding.
+- The task requires exact values from a raster figure/scan but no OCR or source table is available; report the boundary instead of guessing.
+- The task asks for a native chart whose underlying numbers exist only as unreadable pixels; cite the original figure or table, do not redraw invented data.
+- The runtime forbids writing under `/app/work` or `/app/output`, or requires a non-PPTX deliverable only.
+
+Boundary details and baseline comparison live in `references/innovation-boundaries.md`.
 
 ## Hard rules
 
@@ -44,7 +54,45 @@ The pipeline auto-discovers these under `/input` (and accepts overrides):
 
 Edit mode may supply a natural-language request in `task.md` and/or structured `ops` in `case.json`.
 
-## One-command workflow
+## Quality-first workflow (recommended)
+
+The highest-quality path spends a small number of model turns on content judgment, then leaves extraction, building, verification, versioning and rendering to deterministic scripts. Do not stop at the first mechanically extracted draft when budget allows.
+
+```bash
+# 1) Extract sources and write a compact authoring packet (no model call).
+python /skills/weekly-skill/scripts/prepare_authoring_packet.py \
+  --input /input --work /app/work --max-total-chars 30000
+
+# 2) Read /app/work/authoring_packet.json and /app/work/source_index.json.
+#    Author /app/work/slide-workorder.json with the same schema shown below.
+#    Keep every evidence.quote verbatim; paraphrase only claim/bullets/notes.
+
+# 3) Validate evidence, numeric/direction/negation, table and figure paths before building.
+python /skills/weekly-skill/scripts/validate_workorder.py \
+  --workorder /app/work/slide-workorder.json \
+  --source-index /app/work/source_index.json \
+  --spec /app/work/case_contract.json
+
+# 4) Build, verify, render and write the full result.
+python /skills/weekly-skill/scripts/run_pipeline.py \
+  --input /input --workorder /app/work/slide-workorder.json \
+  --output /app/output --work /app/work
+```
+
+Authoring recipe for a good academic deck:
+
+- Match the requested `slide_count` exactly and preserve the requested language, audience and tone.
+- One claim per content slide: a complete, specific sentence of at most about 24 English words or 45 Chinese characters. Lead with the result or takeaway, not "This slide shows...".
+- Title = the shortest claim-like noun phrase (at most about 10 English words or 18 Chinese characters). Prefer a concrete result title over "Key finding 1" or a bare section number.
+- Two or three short support bullets per content slide, each at most about 12 English words or 22 Chinese characters. Bullets add a comparison, mechanism, boundary or implication; they must not repeat the claim or drift into another section.
+- Attach the exact source sentence as `evidence.quote` for every numeric or substantive claim, with `source_id`, `locator` and `role: "claim"`. Preserve all numbers, units, direction and negation.
+- Put transitions, interpretation, limitations and likely questions in `notes`, not in crowded bullets.
+- Use a title slide without evidence; keep a short sources/thanks slide when the role sequence allows it.
+- For edit tasks, change only the requested slides/objects; use `edited_claims` when rewriting a slide's claim and bullets so verification runs against the final deck.
+
+If the task is a small local edit or the remaining time/request budget is tight, use the deterministic baseline below; it is complete, evidence-checked and fast, but its prose is extractive rather than editorially polished.
+
+## Fast deterministic baseline (one command)
 
 Assume the Skill is installed at `/skills/weekly-skill`:
 
@@ -61,10 +109,8 @@ Useful options:
 # Explicit workorder authored by the agent
 python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
 
-# Agent authoring workflow: packet -> edit slide-workorder.json -> validate -> build
-python scripts/prepare_authoring_packet.py --input /input --work /app/work --max-total-chars 30000
-python scripts/validate_workorder.py --workorder /app/work/slide-workorder.json --source-index /app/work/source_index.json --spec /app/work/case_contract.json
-python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
+# Re-run after editing /app/work/slide-workorder.json (resume mode also auto-discovers it)
+python scripts/run_pipeline.py --input /input --output /app/output --work /app/work
 
 # Force mode/template/deck overrides
 python scripts/run_pipeline.py --input /input --mode edit --deck /input/starting-deck.pptx --output /app/output --work /app/work
@@ -76,7 +122,7 @@ python scripts/review_report.py --output /app/output
 python scripts/check_env.py
 ```
 
-The pipeline is deterministic and uses no model calls, so it stays within a strict request/time budget.
+The deterministic baseline uses no model calls, so it stays within a strict request/time budget. The quality-first path uses model calls only to write and repair the workorder; all checks and exports remain deterministic.
 
 ## Pipeline stages
 
@@ -137,7 +183,7 @@ The pipeline is deterministic and uses no model calls, so it stays within a stri
     {
       "id": "S2",
       "role": "result",
-      "title": "Key finding 1",
+      "title": "Structured condition improved the primary endpoint",
       "claim": "Verbatim source sentence with 14.2%.",
       "bullets": [],
       "evidence": [
@@ -259,7 +305,7 @@ Check `result.json` first: `status`, `exceptions`, `uncertainty`, `compliance_ch
 
 Common messages:
 
-- `template_missing_using_bare_16x9_deck`: no template found; deck is still valid but template inheritance is unverified.
+- `template_missing_using_bare_16x9_deck`: no template found; deck is still valid. When the task/case requested a template, `partial_reasons` also records `template_missing` and template inheritance is reported as unverified.
 - `edit_instruction_unparsed`: clause not executed; `changes.md` lists it.
 - `evidence_quote_not_found`: claim quote not in extracted source; fix the workorder or source extraction.
 - `numeric_token_not_in_source`: fabricated/incorrect number.

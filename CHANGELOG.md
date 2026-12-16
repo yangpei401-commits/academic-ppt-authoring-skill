@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+- Reorganized `SKILL.md` around a quality-first authoring path (packet → agent-written workorder → validate → build) with a concrete page-writing recipe for titles, claims, support bullets and speaker notes; the deterministic one-command pipeline remains the fast fallback.
+- Claim-derived titles now prefer a complete leading clause and avoid mid-phrase truncation; added regression examples for English titles that previously ended on "with ..." or "in this synthetic ...".
+- Support-bullet fallback rejects unrelated adjacent-section sentences using topic-token overlap and excludes Abstract summaries unless the slide itself is Abstract; same-chunk/same-section support is unchanged.
+- Structural checks now also flag overlapping text boxes and tiny non-title text; overlap/tiny-text warnings are included in `checks.json` and `review_report`.
+- Template absence now affects status only when the task/case actually references a template (`template_requested`); bare-deck runs for template-free tasks are no longer marked partial solely for that reason.
+- Added `references/gain-measurement.md` (four-equal A/B protocol, page-level machine metrics, local regression entry points), `references/innovation-boundaries.md` (baseline comparison and capability boundaries), an illustrative page-level gold-standard checklist, and refreshed README/SUBMISSION documentation.
+- Frontmatter name aligned to the runtime install name `weekly-skill`; no binary artifacts added to the package.
+
 ## 0.3.0 — 2026-12-15
 
 - Added Poppler-only PDF page-crop fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow), caption search inside merged bbox blocks, and configurable per-page caption cap; verified locally without PyMuPDF.

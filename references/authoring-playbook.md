@@ -21,14 +21,14 @@ Read `/app/work/authoring_packet.json` and check `packet_stats` / `packet_trunca
 
 Keep the schema in `references/workorder-schema.md`. For every content slide:
 
-1. Choose one defensible `claim`; make the slide title a short label, not a sentence.
+1. Choose one defensible `claim`; make the slide title a short claim-like noun phrase (about 10 English words or 18 Chinese characters at most), not a generic "Key finding" label or a full paragraph.
 2. Attach at least one evidence item. `evidence.quote` must be copied exactly from a packet chunk (or an existing `source_index.json` chunk); keep its `source_id` and `locator`.
 3. You may shorten, paraphrase, translate or adapt the claim/bullets to the audience, but:
    - do not change numbers, units or rounding;
    - do not flip increase/decrease or comparison direction;
    - do not add or drop negation/limitation relative to the quote;
    - do not introduce new entities, citations or conclusions.
-4. Keep bullets few and short (typically 0–2); prefer one clear claim and a real figure/table over a wall of text.
+4. Keep 2–3 short support bullets where the source supports them (one clear claim and a real figure/table beat a wall of text); do not pad with unrelated sentences just to reach a count.
 5. Use `role` values adapted to the paper type: `background`, `landscape`, `theme`, `methods`, `result`, `limitation`, `conclusion`; `title` and `sources` may set `evidence_optional: true`.
 6. Figures must reference a packet figure `path`; tables must copy `rows` from a packet table. Never draw or invent a figure/table.
 
@@ -53,7 +53,7 @@ python scripts/run_pipeline.py \
 python scripts/review_report.py --output /app/output
 ```
 
-Inspect `review_report.md`, `checks.json` and `content_map.json`. If the report flags long/dense claims or unused figures/tables, revise the workorder and rerun. Never silently relax verification to clear a flag.
+Inspect `review_report.md`, `checks.json` and `content_map.json`. If the report flags long/dense claims or unused figures/tables, revise the workorder and rerun. Never silently relax verification to clear a flag. Use `examples/page_gold_standard.md` as a per-page checklist (an illustrative checklist, not an official gold standard).
 
 ## Targeted semantic edits
 

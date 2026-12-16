@@ -24,7 +24,7 @@
     {
       "id": "S2",
       "role": "result",
-      "title": "Key finding (illustrative)",
+      "title": "Score changed from 10.0% to 18.5%",
       "claim": "The synthetic intervention changed the score from 10.0% to 18.5% in this illustrative example.",
       "bullets": [],
       "evidence": [
@@ -42,7 +42,7 @@
     {
       "id": "S3",
       "role": "conclusion",
-      "title": "Take-home message (illustrative)",
+      "title": "A verbatim claim can link to a source locator",
       "claim": "The synthetic example shows how a verbatim claim can be linked to a source locator.",
       "bullets": [],
       "evidence": [

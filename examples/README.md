@@ -17,7 +17,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
   --work /tmp/ppt-example/work
 ```
 
-Expected honest outcome with no template and no Office renderer: a valid 3-slide bare 16:9 deck, verified evidence, `status=partial` because template inheritance is unverified and previews are layout proxies. With a template and LibreOffice/`office-renderer`, the same recipe can complete if every check passes.
+Expected honest outcome with no template and no Office renderer: a valid 3-slide bare 16:9 deck, verified evidence, `status=partial` because previews are layout proxies (the task does not request a template, so absence of one is not treated as a missing requirement). With a real renderer and all checks passing, the same template-free recipe can complete.
 
 The locators in `minimal_workorder.json` are illustrative; the verifier will match quotes against the extracted chunks and flag/correct locator mismatches in `content_map.json`.
 

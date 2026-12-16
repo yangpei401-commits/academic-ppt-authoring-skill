@@ -866,6 +866,8 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
         overflow_shapes: list[dict[str, Any]] = []
         out_of_bounds: list[dict[str, Any]] = []
         stretched: list[dict[str, Any]] = []
+        text_rects: list[dict[str, Any]] = []
+        tiny_text: list[dict[str, Any]] = []
         tol = int(min(sw, sh) * 0.01)
         for s in _iter_shapes(slide.shapes):
             text = _shape_text(s)
@@ -874,18 +876,22 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
             left, top, width, height = int(s.left or 0), int(s.top or 0), int(s.width or 0), int(s.height or 0)
             if left < -tol or top < -tol or left + width > sw + tol or top + height > sh + tol:
                 out_of_bounds.append({"name": getattr(s, "name", ""), "rect": [left, top, width, height]})
-            if s.has_text_frame and text.strip() and width > int(sw * 0.12) and height > int(sh * 0.055):
-                is_title = False
-                try:
-                    is_title = s == slide.shapes.title or (getattr(s, "is_placeholder", False) and str(s.placeholder_format.type).startswith("PP_PLACEHOLDER_TYPE.TITLE"))
-                except Exception:
-                    pass
-                font_pt = _effective_font_size(s, is_title=is_title)
-                paragraphs = [p.text for p in s.text_frame.paragraphs if p.text.strip()]
-                req = _estimate_height_pt(paragraphs, width / 12700.0, font_pt)
-                avail = height / 12700.0
-                if req > avail * 1.18 + 4.0:
-                    overflow_shapes.append({"name": getattr(s, "name", ""), "required_pt": round(req, 1), "available_pt": round(avail, 1), "font_pt": font_pt})
+            if s.has_text_frame and text.strip() and width > 0 and height > 0:
+                text_rects.append({"name": getattr(s, "name", ""), "rect": [left, top, width, height], "text": text.strip()[:80]})
+                if width > int(sw * 0.12) and height > int(sh * 0.055):
+                    is_title = False
+                    try:
+                        is_title = s == slide.shapes.title or (getattr(s, "is_placeholder", False) and str(s.placeholder_format.type).startswith("PP_PLACEHOLDER_TYPE.TITLE"))
+                    except Exception:
+                        pass
+                    font_pt = _effective_font_size(s, is_title=is_title)
+                    if font_pt < 8.0 and not is_title:
+                        tiny_text.append({"name": getattr(s, "name", ""), "font_pt": round(font_pt, 1)})
+                    paragraphs = [p.text for p in s.text_frame.paragraphs if p.text.strip()]
+                    req = _estimate_height_pt(paragraphs, width / 12700.0, font_pt)
+                    avail = height / 12700.0
+                    if req > avail * 1.18 + 4.0:
+                        overflow_shapes.append({"name": getattr(s, "name", ""), "required_pt": round(req, 1), "available_pt": round(avail, 1), "font_pt": font_pt})
             if s.shape_type == MSO_SHAPE_TYPE.PICTURE:
                 try:
                     iw, ih = s.image.size
@@ -910,6 +916,26 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
         if stretched:
             sl_issues.append("image_aspect_distorted")
             issues.append({"type": "image_aspect_distorted", "slide": idx, "images": stretched[:3], "severity": "warning"})
+        overlaps: list[dict[str, Any]] = []
+        for i, a in enumerate(text_rects):
+            ax, ay, aw, ah = a["rect"]
+            area_a = max(1, aw * ah)
+            for b in text_rects[i + 1:]:
+                bx, by, bw, bh = b["rect"]
+                ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+                iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+                if not ix or not iy:
+                    continue
+                area_b = max(1, bw * bh)
+                ratio = (ix * iy) / float(min(area_a, area_b))
+                if ratio > 0.22:
+                    overlaps.append({"a": a["name"], "b": b["name"], "overlap_ratio": round(ratio, 3)})
+        if overlaps:
+            sl_issues.append("text_box_overlap")
+            issues.append({"type": "text_box_overlap", "slide": idx, "pairs": overlaps[:4], "severity": "warning"})
+        if tiny_text:
+            sl_issues.append("tiny_unreadable_text")
+            issues.append({"type": "tiny_unreadable_text", "slide": idx, "shapes": tiny_text[:4], "severity": "warning"})
         notes = ""
         try:
             if slide.has_notes_slide:

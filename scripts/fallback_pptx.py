@@ -683,6 +683,7 @@ def _build_generation_parts(template_path: str | None, spec: dict[str, Any], pla
         before_hashes = {}
         _clear_existing_slides(parts)
         warnings.append("fallback_pptx_without_python_pptx")
+        warnings.append("template_missing_using_bare_16x9_deck" if spec.get("template_requested") else "bare_16x9_deck_used")
     sw, sh = _slide_size(parts)
     style = _theme_style(parts)
     notes_master, _ = _ensure_notes_master(parts)

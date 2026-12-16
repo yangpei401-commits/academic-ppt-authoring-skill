@@ -968,7 +968,7 @@ def build_generate(spec: dict[str, Any], plan: dict[str, Any], source_index: dic
         prs.slide_width = Inches(13.333)
         prs.slide_height = Inches(7.5)
         before_hashes = {}
-        warnings.append("template_missing_using_bare_16x9_deck")
+        warnings.append("template_missing_using_bare_16x9_deck" if spec.get("template_requested") else "bare_16x9_deck_used")
 
     style = theme_style(prs)
     used_layouts: dict[int, int] = {}

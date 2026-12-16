@@ -325,9 +325,9 @@ def build_result(
         partial_reasons.append("template_master_changed")
     if render.get("render_status") != "rendered":
         partial_reasons.append(f"render_status:{render.get('render_status')}")
-    if spec.get("mode") == "generate" and not spec.get("template_path"):
+    if spec.get("mode") == "generate" and not spec.get("template_path") and spec.get("template_requested"):
         partial_reasons.append("template_missing")
-    if any("template_missing" in w for w in build_warnings):
+    if spec.get("template_requested") and any("template_missing" in w for w in build_warnings):
         partial_reasons.append("template_missing_fallback")
     if any("figure_missing" in w or "figure_insert_failed" in w for w in build_warnings):
         partial_reasons.append("figure_insert_issue")
@@ -380,7 +380,7 @@ def build_result(
         uncertainties.append(f"Export/preview is incomplete: render_status={render.get('render_status')}.")
     if render.get("warnings"):
         uncertainties.extend(render["warnings"])
-    if not spec.get("template_path") and spec.get("mode") == "generate":
+    if spec.get("template_requested") and not spec.get("template_path") and spec.get("mode") == "generate":
         uncertainties.append("No target template was found; a bare 16:9 editable deck was used, so template layout inheritance could not be verified.")
     if spec.get("mode") == "edit" and not op_results:
         uncertainties.append("No structured or parseable edit operation was found; the starting deck was preserved unchanged.")

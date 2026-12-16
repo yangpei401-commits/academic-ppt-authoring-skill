@@ -483,6 +483,10 @@ def load_case(
         if m:
             title = m.group(1).strip()
     footer = _first_text(_search_values(case_obj, {"footer", "footertext", "runningfooter"}, skip={"outputcontract"})) or ""
+    task_template_hint = re.search(r"(?:\btemplate\b|target-template|模板|母版|\bmaster\b|\blayout\b)", full_task_text, re.I)
+    template_negated = bool(re.search(r"(?:\bno\b|\bwithout\b|do not use|don't use|无需|不需要|不使用).{0,25}(?:template|模板)", full_task_text, re.I))
+    template_hint = _first_text(_search_values(case_obj, {"template", "templatepath", "templatefile", "templaterequired"}, skip={"outputcontract"})) or ""
+    template_requested = bool((task_template_hint and not template_negated) or template_hint)
 
     # Source files: documents, data, images; exclude metadata/template/starting deck.
     exclude = {p.resolve() for p in (template, starting) if p}
@@ -548,7 +552,7 @@ def load_case(
         warnings.append("case_json_missing")
     if not task_file.exists():
         warnings.append("task_md_missing")
-    if template is None:
+    if template is None and template_requested:
         warnings.append("template_missing")
     if mode == "edit" and starting is None:
         warnings.append("edit_mode_without_starting_deck")
@@ -572,6 +576,7 @@ def load_case(
         "max_slides": sc["max_slides"],
         "slide_count_source": sc["source"],
         "template_path": str(template) if template else None,
+        "template_requested": template_requested,
         "starting_deck_path": str(starting) if starting else None,
         "source_files": source_files,
         "figure_files": [str(p) for p in figure_files],

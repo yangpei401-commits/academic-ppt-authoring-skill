@@ -32,6 +32,18 @@ Runtime budgets can be capped with `PPT_OCR_BUDGET_SEC` (default 180) and `PPT_R
 
 ## Quick start
 
+For best slide quality, use the authoring workflow (one or two model turns for content judgment, deterministic build/verify):
+
+```bash
+python /skills/weekly-skill/scripts/prepare_authoring_packet.py --input /input --work /app/work --max-total-chars 30000
+# Agent reads /app/work/authoring_packet.json and writes /app/work/slide-workorder.json
+python /skills/weekly-skill/scripts/validate_workorder.py --workorder /app/work/slide-workorder.json --source-index /app/work/source_index.json --spec /app/work/case_contract.json
+python /skills/weekly-skill/scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
+python /skills/weekly-skill/scripts/review_report.py --output /app/output
+```
+
+Fast deterministic baseline (good for small edits or tight budgets):
+
 ```bash
 python /skills/weekly-skill/scripts/check_env.py
 
@@ -52,16 +64,6 @@ Common overrides:
 --workorder /app/work/slide-workorder.json
 --slide-count 8
 --language auto|en|zh
-```
-
-Agent-authored (semantic rewrite / audience / translation) workflow:
-
-```bash
-python scripts/prepare_authoring_packet.py --input /input --work /app/work
-# Agent reads /app/work/authoring_packet.json and writes /app/work/slide-workorder.json
-python scripts/validate_workorder.py --workorder /app/work/slide-workorder.json --source-index /app/work/source_index.json --spec /app/work/case_contract.json
-python scripts/run_pipeline.py --input /input --workorder /app/work/slide-workorder.json --output /app/output --work /app/work
-python scripts/review_report.py --output /app/output
 ```
 
 The evidence quote must remain verbatim; authored claims may be concise paraphrases/translations if numbers, direction and negation stay faithful. A workorder can also carry `edited_claims` entries (new claim/bullets/notes + verbatim evidence) for edit-mode semantic rewrites; they are converted to ops and rechecked after build. Use `--max-total-chars` (default 30000) on the packet command to keep long PDFs within the model context budget; truncation is reported in `packet_truncated` / `omitted_sections`.
@@ -101,6 +103,8 @@ submission/
 │   ├── template-and-edit-rules.md
 │   ├── workorder-schema.md
 │   ├── authoring-playbook.md
+│   ├── innovation-boundaries.md
+│   ├── gain-measurement.md
 │   └── failure-catalog.md
 └── examples/
     ├── README.md
@@ -109,7 +113,8 @@ submission/
     ├── minimal_source.md
     ├── minimal_workorder.json
     ├── edit_ops_example.json
-    └── edited_claims_example.json
+    ├── edited_claims_example.json
+    └── page_gold_standard.md
 ```
 
 ## What it reads
@@ -134,8 +139,10 @@ submission/
 
 ## Design choices
 
+- **Quality-first authoring, deterministic build:** the recommended path gives the Agent a compact packet and asks it to write a short one-claim-per-slide workorder; extraction, construction, evidence/numeric checks, versioning and export remain deterministic. The one-command extractive baseline is the fallback for small edits or tight budgets.
 - **Evidence-first, controlled paraphrase allowed:** evidence quotes are always verbatim source sentences; slide claims/bullets may be shortened, paraphrased, translated or audience-adapted by an Agent, while numeric, direction and negation fidelity are verified. The deterministic planner remains extractive by default.
 - **Content contract:** each slide's numbers are checked only against its own evidence quotes/locators and metadata; table cells are checked against real source table cells; actual built PPTX text is compared back to the plan.
+- **Layout hygiene:** claim-derived titles are trimmed at clause boundaries, and structural checks flag text overflow, overlapping text boxes, tiny non-title text, out-of-bounds shapes and distorted images without pretending to be a real Office render.
 - **Doc-type adaptation:** review/survey and theory papers get different slide-role sequences from empirical papers; titles avoid journal headers and figure captions.
 - **Real figures only:** embedded/input images reveal captions and locators; vector/multi-panel figures are saved as clearly labelled real PDF page crops (`kind=page_crop`) with PyMuPDF when available and a Poppler-only fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow) otherwise; DOCX embedded images are mapped to nearby captions. Never redrawn.
 - **Schema-aware contract:** `result.json` mirrors every contract key, validates nested required keys/basic types in `contract_validation`, and never silently drops unanswerable fields.

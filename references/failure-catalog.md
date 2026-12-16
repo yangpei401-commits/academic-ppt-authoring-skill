@@ -4,8 +4,8 @@
 |---|---|---|
 | `case_json_missing` | `result.uncertainty` | `/input/case.json` absent; task.md or defaults used. Confirm case id and output contract. |
 | `task_md_missing` | `result.uncertainty` | `/input/task.md` absent; constraints inferred from case.json/filenames. |
-| `template_missing` | `partial_reasons` | No target template for generation; bare 16:9 deck used and template inheritance unverified. |
-| `template_missing_fallback` | `partial_reasons` | Builder had to fall back to bare deck. |
+| `template_missing` | `partial_reasons` | Task/case references a template but none was found; bare 16:9 deck used and template inheritance unverified. |
+| `template_missing_fallback` | `partial_reasons` | Builder had to fall back to bare deck, only when a template was requested. |
 | `template_master_changed` | `partial_reasons` | Master/layout/theme part hash changed. Inspect `template_integrity` in `checks.json`. |
 | `edit_mode_without_starting_deck` | input warnings | Edit requested but no starting `.pptx` classified. Supply `--deck` or label the file clearly. |
 | `edit_ops_empty` | `partial_reasons` | Edit mode but no structured/parsed op. Starting deck preserved unchanged. |
