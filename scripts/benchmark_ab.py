@@ -38,9 +38,23 @@ def metrics_from_dir(directory: Path) -> dict[str, Any]:
     template = checks.get("template") or {}
     summary = content_map.get("summary") or {}
     review_summary = checks.get("review_report_summary") or review.get("summary") or {}
+    page_gold = read_json(directory / "page_gold_standard.json", {}) or {}
+    pg_summary = page_gold.get("summary") or {}
+    cache = result.get("cache") or {}
+    stages = result.get("stage_timings") or {}
+    artifact_manifest = read_json(directory / "artifact_manifest.json", {}) or {}
+    ops = result.get("ops") or []
+    diff_summary = (result.get("deck_diff") or {}).get("summary") or {}
+    render_summary = result.get("render") or {}
+    wall = 0.0
+    try:
+        wall = round(sum(float(v) for v in stages.values() if isinstance(v, (int, float))), 3)
+    except Exception:
+        wall = 0.0
     return {
         "status": result.get("status"),
         "outcome": result.get("outcome"),
+        "skill_version": result.get("skill_version"),
         "slide_count": _int(result.get("slide_count") or structural.get("slide_count")),
         "template_used": bool((template or {}).get("used")),
         "template_master_unchanged": (template or {}).get("master_unchanged"),
@@ -61,6 +75,22 @@ def metrics_from_dir(directory: Path) -> dict[str, Any]:
         "content_map_verified_items": _int(summary.get("evidence_items") or evidence.get("verified_items")),
         "review_quality_flags": _int(review_summary.get("quality_flag_count")),
         "review_error_flags": _int(review_summary.get("error_flag_count")),
+        "page_gold_status": pg_summary.get("status"),
+        "page_gold_pass": _int(pg_summary.get("pass")),
+        "page_gold_warn": _int(pg_summary.get("warn")),
+        "page_gold_fail": _int(pg_summary.get("fail")),
+        "artifact_files": _int(artifact_manifest.get("file_count")),
+        "artifact_bytes": _int(artifact_manifest.get("total_bytes")),
+        "cache_hit": bool(cache.get("hit")),
+        "cache_reused": bool(cache.get("reused")),
+        "stage_seconds_sum": wall,
+        "pdf_quality_checked": bool((render_summary.get("pdf_quality") or {})),
+        "render_preview_kind": render_summary.get("preview_kind"),
+        "ops_total": len(ops),
+        "ops_completed": sum(1 for o in ops if o.get("status") == "completed"),
+        "ops_failed": sum(1 for o in ops if o.get("status") != "completed"),
+        "diff_modified": _int(diff_summary.get("modified")),
+        "diff_removed": _int(diff_summary.get("removed")),
     }
 
 
@@ -72,6 +102,10 @@ def compare(baseline: Path, skill: Path) -> dict[str, Any]:
         "evidence_unverified": s["evidence_unverified"] - b["evidence_unverified"],
         "structural_issue_count": s["structural_issue_count"] - b["structural_issue_count"],
         "review_quality_flags": s["review_quality_flags"] - b["review_quality_flags"],
+        "page_gold_fail": s["page_gold_fail"] - b["page_gold_fail"],
+        "page_gold_pass": s["page_gold_pass"] - b["page_gold_pass"],
+        "ops_failed": s["ops_failed"] - b["ops_failed"],
+        "diff_modified": s["diff_modified"] - b["diff_modified"],
         "slide_count": s["slide_count"] - b["slide_count"] if b["slide_count"] else None,
     }
     return {

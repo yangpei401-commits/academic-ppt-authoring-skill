@@ -80,8 +80,13 @@ def _excluded_sentence(s: str) -> bool:
         return True
     if re.match(r"^(references?|bibliography|acknowledg(?:e)?ments?|funding|conflict of interest|author contributions|keywords?|highlights)\b", low):
         return True
-    if re.match(r"^(fig(?:ure)?\.?|table)\s*\d+[a-z]?\b", low):
-        return True
+    fm = re.match(r"^(fig(?:ure)?\.?|table)\s*\d+[a-z]?\b", low)
+    if fm:
+        # Exclude caption-style openers ("Figure 2. ...") but keep result
+        # sentences that merely reference a figure/table ("Figure 3 shows ...").
+        tail = low[fm.end():].lstrip(" .:|-–—")
+        if not re.match(r"^(?:show(?:s|ed|n)?|reveal(?:s|ed)?|compar(?:e|es|ed)|illustrat(?:e|es|ed)|depict(?:s|ed)?|plot(?:s|ted)?|report(?:s|ed)?|summari[sz](?:e|es|ed)|present(?:s|ed)?|indicat(?:e|es|ed))\b", tail):
+            return True
     if re.search(r"^(doi|https?://|www\.)", low):
         return True
     if re.search(r"(©|copyright|all rights reserved|corresponding author|e-?mail:)", low):
@@ -394,14 +399,20 @@ def _presenter_notes(
             notes += f" 页面含真实来源{'图' if evidence_kind == 'figure' else '表'}；请读图注/表注及其定位，不要口述图上未标出的数字。"
         if role == "background":
             notes += " 过渡：把本页的缺口连接到下一页的研究问题。"
+        elif role in {"aim", "question"}:
+            notes += " 讲解提示：把本页问题读成一个可回答的句子，并说明下一页如何回答它。"
         elif role == "methods":
             notes += " 可能被问：样本、测量或对照是什么？请引用方法定位，不要补充未记录细节。"
-        elif role == "result":
+        elif role in {"result", "theme"}:
             notes += " 可能被问：效应大小和对照是什么？只复述证据中的数字，不现场计算新数字。"
         elif role == "limitation":
             notes += " 可能被问：这条局限限制哪一条结论？明确适用范围。"
         elif role == "conclusion":
             notes += " 回收开场问题，并用证据定位收束；不要引入新结论。"
+        elif role == "landscape":
+            notes += " 讲解提示：用一条主线串联主题，不要把综述页讲成逐篇摘要。"
+        elif role == "evidence":
+            notes += " 讲解提示：先说明本页补充证据与主结果的关系，再读定位；不要把补充材料讲成新的主结论。"
         if claim_trunc:
             notes += " 页面主张用省略号截断；完整原文保存在证据映射中。"
         return notes
@@ -414,14 +425,20 @@ def _presenter_notes(
         notes += f" This slide uses a real source {evidence_kind}; read its caption/locator and do not voice numbers not shown in it."
     if role == "background":
         notes += " Transition: connect this gap to the research question on the next slide."
+    elif role in {"aim", "question"}:
+        notes += " Presenter move: read the question as one answerable sentence and preview how the next slide answers it."
     elif role == "methods":
         notes += " Likely question: what was measured, in which sample, and against what comparator? Answer from the methods locator, not memory."
-    elif role == "result":
+    elif role in {"result", "theme"}:
         notes += " Likely question: how large is the effect and what is the comparator? Re-state only the quoted numbers; do not compute new ones live."
     elif role == "limitation":
         notes += " Likely question: which claim does this caveat constrain? State the scope explicitly."
     elif role == "conclusion":
         notes += " Return to the opening question and close with the evidence locator; introduce no new claim."
+    elif role == "landscape":
+        notes += " Presenter move: organize the survey around one thread rather than summarizing paper by paper."
+    elif role == "evidence":
+        notes += " Presenter move: explain how this supporting evidence relates to the main result, then read its locator; do not present it as a new primary conclusion."
     if claim_trunc:
         notes += " The on-slide claim is truncated with an ellipsis; the full verbatim sentence is preserved in the evidence map."
     return notes
@@ -570,14 +587,26 @@ def _chart_from_table(table: dict[str, Any], rows: list[list[str]], language: st
             break
     if not series:
         return None
-    if re.search(r"\b(?:line|trend)\b|折线|趋势", str(task_hint), re.I):
+    hint = str(task_hint or "")
+    if re.search(r"\b(?:pie|donut|doughnut)\b|饼图|环图", hint, re.I) and len(series) == 1:
+        kind = "pie"
+    elif re.search(r"\b(?:line|trend)\b|折线|趋势", hint, re.I):
         kind = "line"
-    elif re.search(r"\bbar\b|horizontal|条形图|横向", str(task_hint), re.I):
+    elif re.search(r"\bbar\b|horizontal|条形图|横向", hint, re.I):
         kind = "bar"
     else:
         kind = "column"
     caption = normalize_ws(str(table.get("caption") or table.get("locator") or "Source data"))
     chart_title = series[0]["name"] if len(series) == 1 else (header[1] if len(header) > 1 else "Source data")
+    units = []
+    for name in [str(header[0] or "")] + [s["name"] for s in series]:
+        m = re.search(r"(\(([^()]{1,12})\)|\[([^\[\]]{1,12})\]|（([^（）]{1,12})）|(%|％))", name)
+        if m:
+            units.append((m.group(2) or m.group(3) or m.group(4) or m.group(5) or "").strip())
+    unit = units[0] if units and len(set(units)) == 1 else ""
+    if unit in {"%", "％", "percent", "percentage"}:
+        unit = "%"
+    y_axis = (series[0]["name"] if len(series) == 1 else "Value") + (f" ({unit})" if unit and unit != "%" else "")
     return {
         "chart_id": f"{table.get('id') or table.get('table_id') or 'table'}-chart",
         "table_id": table.get("id") or table.get("table_id"),
@@ -586,6 +615,11 @@ def _chart_from_table(table: dict[str, Any], rows: list[list[str]], language: st
         "caption": caption,
         "title": chart_title,
         "kind": kind,
+        "x_axis": header[0] or "Category",
+        "y_axis": y_axis,
+        "unit": unit,
+        "number_format": '0.0"%"' if unit == "%" else "#,##0.0##",
+        "data_labels": bool(re.search(r"data\s*label|值标签|数据标签", hint, re.I)),
         "categories": categories,
         "series": series,
         "truncated": len(rows) - 1 > max_rows,
@@ -593,6 +627,7 @@ def _chart_from_table(table: dict[str, Any], rows: list[list[str]], language: st
             "source_table_id": table.get("id") or table.get("table_id"),
             "category_column": header[0] if header else "",
             "value_columns": [s["name"] for s in series],
+            "value_units": {s["name"]: (unit or "") for s in series} if unit else {},
         },
     }
 
@@ -637,6 +672,28 @@ def _role_sequence(n: int, doc_type: str = "empirical") -> list[str]:
     # n >= 10: 4 opening + (n-7) results + limitation + conclusion + sources = n
     result_count = max(1, n - 7)
     return ["title", "background", "aim", "methods"] + ["result"] * result_count + ["limitation", "conclusion", "sources"]
+
+
+def _apply_required_roles(roles: list[str], required: list[str] | None) -> list[str]:
+    """Keep task-mandated roles while preserving title/opening/conclusion."""
+    out = list(roles)
+    protected = {"title", "conclusion", "sources"}
+    for req in required or []:
+        req = str(req or "").strip().lower()
+        if not req or req in out:
+            continue
+        # Prefer replacing a generic result/evidence slot, from the end; never
+        # remove the title or conclusion when another slot exists.
+        candidates = [i for i, r in enumerate(out) if r not in protected]
+        if not candidates:
+            continue
+        target = candidates[-1]
+        for i in reversed(candidates):
+            if out[i] in {"result", "theme", "evidence"}:
+                target = i
+                break
+        out[target] = req
+    return out
 
 
 def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: dict[str, Any]) -> dict[str, Any]:
@@ -698,7 +755,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
         }
 
     doc_type = _detect_doc_type(source_index, spec)
-    roles = _role_sequence(n, doc_type)
+    roles = _apply_required_roles(_role_sequence(n, doc_type), spec.get("required_roles"))
     used: set[str] = set()
     used_figs: set[str] = set()
     slides: list[dict[str, Any]] = []
@@ -763,7 +820,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
                 "evidence": [],
                 "figure": None,
                 "evidence_optional": True,
-                "notes": f"Title slide. Source materials: {', '.join(d['name'] for d in docs)}. Present the research question and roadmap in one sentence.",
+                "notes": f"Title slide. Source materials: {', '.join(d['name'] for d in docs)}. Opening move: state the research question and one-sentence roadmap; no new result numbers on this slide.",
                 "layout_hint": "title",
             })
             continue
@@ -778,7 +835,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
                 id_text = ""
                 if ids:
                     id_text = " | " + "; ".join(f"{x.get('type')}: {x.get('value')}" for x in ids[:3] if isinstance(x, dict))
-                bullets.append(f"{prefix}{d['name']} — locator base: {d.get('source_id', d['name'])}; extraction: {method}{pages}; chunks: {d.get('chunk_count', 0)}{id_text}")
+                bullets.append(f"{prefix}{d['name']} — locator: {d.get('source_id', d['name'])}; {method}{pages}{id_text}")
             if not bullets:
                 bullets = ["No source documents were found."]
             slides.append({
@@ -790,7 +847,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
                 "evidence": [],
                 "figure": None,
                 "evidence_optional": True,
-                "notes": "Reference slide. Source names and locators are generated from the actual input files; no bibliographic details are invented. The page-level evidence map lists exact quotes and locators.",
+                "notes": "Reference slide. Source names and locators are generated from the actual input files; no bibliographic details are invented. Do not read metadata aloud; point listeners to the page-level evidence map for exact quotes and locators.",
                 "layout_hint": "content",
             })
             continue
@@ -849,10 +906,10 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
     tables_bound = 0
     charts_bound = 0
     task_text = spec.get("task_text") or ""
-    chart_hint = bool(re.search(r"\b(?:chart|plot|graph|visuali[sz]e|bar\s+chart|line\s+chart|column\s+chart)\b|柱状图|折线图|条形图|趋势图|图表", task_text, re.I))
+    chart_hint = bool(re.search(r"\b(?:chart|plot|graph|visuali[sz](?:e|ation)|bar\s+chart|line\s+chart|column\s+chart|pie\s+chart|trend\s+chart)\b|柱状图|折线图|条形图|趋势图|饼图|图表|数据可视化", task_text, re.I))
     tabular_doc = any((d.get("kind") in {"table", "csv", "tsv", "xlsx", "xls"}) for d in docs)
+    chosen_table = None
     if source_index.get("tables") and (tabular_doc or re.search(r"\btable\b|表格|表\s*\d", task_text, re.I) or chart_hint):
-        chosen_table = None
         candidates_table = []
         for t in source_index.get("tables") or []:
             raw_rows = t.get("rows") or []
@@ -994,12 +1051,16 @@ OP_ALIASES = {
     "duplicate_slide": "duplicate_slide", "copy_slide": "duplicate_slide", "复制页": "duplicate_slide",
     "replace_image": "replace_image", "set_image": "replace_image", "替换图片": "replace_image",
     "insert_slide": "insert_slide", "add_slide": "insert_slide", "新增页": "insert_slide", "插入页": "insert_slide",
+    "translate_slide": "translate_slide", "translate": "translate_slide", "翻译页面": "translate_slide",
+    "adapt_audience": "adapt_audience", "change_audience": "adapt_audience", "换受众": "adapt_audience",
+    "reorder_slides": "reorder_slides", "reorder": "reorder_slides", "重排页面": "reorder_slides",
 }
 
 
 SAFE_RANGE_OPS = {
     "set_title", "set_subtitle", "replace_text", "set_bullets", "append_bullets",
     "set_notes", "add_notes", "replace_image", "set_claim", "delete_bullet", "compress_slide",
+    "translate_slide", "adapt_audience",
 }
 
 
@@ -1071,13 +1132,14 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
     page_re = re.compile(r"(?:第\s*(\d+)\s*(?:页|张)|(?:slides?|pages?|p\.)\s*(\d+))", re.I)
     range_re = re.compile(r"(?:(?:slides?|pages?)\s*(\d+)\s*[-–—~到至]\s*(\d+)|第\s*(\d+)\s*[-–—~到至]\s*(\d+)\s*(?:页|张))", re.I)
     edit_verb_re = re.compile(
-        r"改|换|替换|删除|删去|移除|移动|移到|移至|添加|增加|插入|复制|备注|讲稿|标题|图片|要点|压缩|精简|缩短|主张|观点|"
-        r"\b(?:edit|replace|remove|delete|move|add|duplicate|copy|insert|set|change|update|append|retitle|subtitle|notes?|bullets?|image|title|compress|shorten|condense|claim)\b",
+        r"改|换|替换|删除|删去|删掉|移除|去掉|移动|移到|移至|添加|增加|插入|复制|备注|讲稿|标题|图片|要点|压缩|精简|缩短|主张|观点|"
+        r"翻译|译成|英文|中文|受众|重排|排序|合并|拆分|"
+        r"\b(?:edit|replace|remove|delete|move|add|duplicate|copy|insert|set|change|update|append|retitle|subtitle|notes?|bullets?|image|title|compress|shorten|condense|claim|translate|audience|reorder|merge|split)\b",
         re.I,
     )
     action_re = re.compile(
-        r"标题|副标题|替换|删除|删去|移除|移动|移到|移至|复制|备注|讲稿|图片|要点|插入|压缩|精简|缩短|主张|观点|"
-        r"\b(?:title|subtitle|replace|delete|remove|move|duplicate|copy|notes?|image|bullets?|insert|append|set|change|compress|shorten|condense|claim)\b",
+        r"标题|副标题|替换|删除|删去|删掉|移除|去掉|移动|移到|移至|复制|备注|讲稿|图片|要点|插入|压缩|精简|缩短|主张|观点|翻译|受众|重排|排序|合并|拆分|"
+        r"\b(?:title|subtitle|replace|delete|remove|move|duplicate|copy|notes?|image|bullets?|insert|append|set|change|compress|shorten|condense|claim|translate|audience|reorder|merge|split)\b",
         re.I,
     )
     quote_re = re.compile(r"[“\"「『']([^”\"」』']+)[”\"」』']")
@@ -1105,6 +1167,25 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
         pm = page_re.search(piece)
         rm = range_re.search(piece)
         if not pm and not rm:
+            # A global "insert a new slide ..." request has no source slide;
+            # append it and let the explicit after/before target move it.
+            if re.search(r"(?:插入|新增|添加|加)\s*(?:一页|一个|1\s*页|新的?)?\s*(?:幻灯片|slide|页)|"
+                         r"\b(?:insert|add|create)\s+(?:a\s+|one\s+|new\s+)?(?:slide|page)\b", piece, re.I):
+                qtitle = quote_re.search(piece)
+                title_m = re.search(r"(?:标题(?:为|是|设为|改成)?|titled?|title\s*[:=]?)\s*[:：]?\s*([^,，。;；\n]+)", piece, re.I)
+                title_new = (qtitle.group(1).strip() if qtitle else (title_m.group(1).strip(" .,，。;；") if title_m else "New slide"))
+                bullets = [q.strip() for q in quote_re.findall(piece)]
+                if qtitle and bullets and bullets[0] == title_new:
+                    bullets = bullets[1:]
+                op_new: dict[str, Any] = {"op": "insert_slide", "title": title_new, "bullets": bullets[:6], "reason": piece}
+                after_m = re.search(r"(?:after|before|之后|之前)\s*(?:slide|page|第)?\s*(\d+)", piece, re.I)
+                pos_m = re.search(r"(?:at|to|position|slot|位置)\s*(?:slide|page|第)?\s*(\d+)", piece, re.I)
+                if after_m:
+                    op_new["after"] = int(after_m.group(1))
+                elif pos_m:
+                    op_new["to"] = int(pos_m.group(1))
+                ops.append(op_new)
+                continue
             gm = re.search(r"(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+)$", piece, re.I)
             if not gm:
                 gm = re.search(r"(?:将|把)?\s*(.+?)\s*(?:替换为|替换成|改成|改为)\s*(.+)$", piece, re.I)
@@ -1144,8 +1225,51 @@ def parse_edit_ops(task_text: str) -> tuple[list[dict[str, Any]], list[str]]:
                 o["slide"] = target
                 ops.append(o)
 
+        # Insert a new slide. Keep this before set_title so "insert a slide
+        # titled ..." is not mistaken for editing the source slide's title.
+        if re.search(r"(?:插入|新增|添加|加)\s*(?:一页|一个|1\s*页|新的?)?\s*(?:幻灯片|slide|页)|"
+                     r"\b(?:insert|add|create)\s+(?:a\s+|one\s+|new\s+)?(?:slide|page)\b", rest, re.I) and not re.search(r"(备注|notes?|要点|bullet)", rest, re.I):
+            after_m = re.search(r"(?:after|before|之后|之前)\s*(?:slide|page|第)?\s*(\d+)", piece, re.I)
+            pos_m = re.search(r"(?:at|to|position|slot|位置)\s*(?:slide|page|第)?\s*(\d+)", piece, re.I)
+            qtitle = quote_re.search(rest)
+            title_m = re.search(r"(?:标题(?:为|是|设为|改成)?|titled?|title\s*[:=]?)\s*[:：]?\s*([^,，。;；\n]+)", rest, re.I)
+            title_new = (qtitle.group(1).strip() if qtitle else (title_m.group(1).strip(" .,，。;；") if title_m else "New slide"))
+            bullets = [q.strip() for q in quote_re.findall(rest)]
+            if qtitle and bullets and bullets[0] == title_new:
+                bullets = bullets[1:]
+            op_new: dict[str, Any] = {"op": "insert_slide", "title": title_new, "bullets": bullets[:6], "reason": piece}
+            if after_m:
+                op_new["after"] = int(after_m.group(1))
+            elif pos_m:
+                op_new["to"] = int(pos_m.group(1))
+            else:
+                op_new["after"] = slide
+            ops.append(op_new)
+            continue
+
+        # Replace a real image on a slide with a supplied image path.
+        if re.search(r"(图片|图像|\bimage\b|\bfigure\b)", rest, re.I) and re.search(r"(替换|更换|改成|改为|\breplace\b|\bchange\b|\bset\b)", rest, re.I):
+            q = quote_re.search(rest)
+            path_m = re.search(r"(?:with|to|为|成)\s*[:：]?\s*([^\s,，。;；]+\.(?:png|jpg|jpeg|webp|bmp|tiff?|svg))", rest, re.I)
+            image_path = (q.group(1).strip() if q else (path_m.group(1).strip(" .,，。;；") if path_m else ""))
+            if image_path:
+                emit({"op": "replace_image", "path": image_path, "reason": piece})
+                continue
+
+        if re.search(r"(翻译|译成|translate|英文|中文|换受众|受众|audience)", rest, re.I):
+            # Translation/audience rewriting needs an authored claim or
+            # edited_claims entry; never fake it by copying the old words.
+            unparsed.append("requires_authored_rewrite: " + piece)
+            continue
+
+        # Reorder/merge/split requests are intentionally not guessed: they
+        # need explicit target slides or structured ops.
+        if re.search(r"(重排|排序|reorder|merge|合并|split|拆分)", rest, re.I):
+            unparsed.append(piece)
+            continue
+
         # Delete slide
-        if re.search(r"^(?:删除|删去|移除|delete|remove)\b", rest, re.I) and not re.search(r"(要点|文字|备注|图片|bullet|text|note|image|claim)", rest, re.I):
+        if (re.search(r"^(?:删除|删去|删掉|移除|去掉)", rest) or re.search(r"^(?:delete|remove)\b", rest, re.I)) and not re.search(r"(要点|文字|备注|图片|bullet|text|note|image|claim)", rest, re.I):
             emit({"op": "delete_slide", "reason": piece})
             continue
         # Move slide

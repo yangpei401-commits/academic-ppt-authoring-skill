@@ -477,6 +477,36 @@ def load_case(
     else:
         language = detect_language(full_task_text, audience, default="en")
 
+    # Optional role requirements from case.json or task wording.
+    required_roles: list[str] = []
+    raw_required = _search_values(case_obj, {"requiredroles", "required_sections", "mustincludeslides", "must_include"}, skip={"outputcontract"})
+    for raw in raw_required:
+        if isinstance(raw, list):
+            for x in raw:
+                if isinstance(x, str):
+                    required_roles.append(x.strip().lower())
+        elif isinstance(raw, str):
+            required_roles.extend(x.strip().lower() for x in re.split(r"[,;/|，；、]+", raw) if x.strip())
+    role_map = {
+        "background": "background", "背景": "background",
+        "method": "methods", "methods": "methods", "方法": "methods", "方法学": "methods",
+        "result": "result", "results": "result", "结果": "result", "发现": "result",
+        "limitation": "limitation", "limitations": "limitation", "局限": "limitation", "限制": "limitation",
+        "conclusion": "conclusion", "conclusions": "conclusion", "结论": "conclusion", "总结": "conclusion",
+        "aim": "aim", "objective": "aim", "目标": "aim", "问题": "question", "question": "question",
+        "theme": "theme", "主题": "theme", "landscape": "landscape", "综述": "landscape",
+    }
+    req_blob = " ".join(str(x) for x in raw_required) + " " + full_task_text
+    for token in re.findall(r"(?:必须包含|必须包括|must\s+include|include\s+(?:a|an|the)?\s*)([^。.;\n]{1,80})", req_blob, re.I):
+        for key, role in role_map.items():
+            if key in token.lower():
+                required_roles.append(role)
+    for key, role in role_map.items():
+        if re.search(rf"(?:必须有|需要|包含|包括|包括一页)\s*[^。.;\n]{{0,12}}{re.escape(key)}", full_task_text, re.I):
+            required_roles.append(role)
+    required_roles = [role_map.get(r, r) for r in required_roles]
+    required_roles = [r for r in dict.fromkeys(required_roles) if r in {"background", "question", "aim", "methods", "result", "theme", "landscape", "limitation", "conclusion", "sources"}]
+
     title = _first_text(_search_values(case_obj, {"title", "presentationtitle", "talktitle", "topic"}, skip={"outputcontract"})) or ""
     if not title:
         m = re.search(r"^(?:#+\s*)?(?:标题|题目|title)\s*[:：]\s*(.+)$", full_task_text, re.I | re.M)
@@ -569,6 +599,7 @@ def load_case(
         "footer": footer,
         "audience": audience,
         "language": language,
+        "required_roles": required_roles,
         "duration_minutes": duration_minutes,
         "slide_count": sc["slide_count"],
         "slide_count_exact": bool(sc["slide_count_exact"]),

@@ -85,10 +85,10 @@ This is deliberately **per-slide**: a number that exists only on another page/so
 | `rendered` | Real PDF converted and one PNG per slide produced |
 | `rendered_with_warnings` | Real PDF exists but page count or preview count differs |
 | `pdf_rendered_preview_missing` | Real PDF exists, but PDF-to-PNG conversion failed |
-| `proxy_only` | No Office renderer; Pillow layout proxies only, explicitly labelled |
+| `proxy_only` | No Office renderer; Pillow layout proxies and a watermarked `layout_proxy_pdf` only, explicitly labelled |
 | `render_unavailable` | No real render and no proxy produced |
 | `skipped` | `--no-render` debug flag |
 
-Never describe `proxy_only` previews as an Office render or as the final visual check.
+Never describe `proxy_only` previews or the watermarked proxy PDF as an Office render or as the final visual check. Real PDFs are additionally checked, when tools exist, with `pdfinfo` (page count), `pdffonts` (embedded fonts) and `pdftotext` (extractable page text); unavailability is recorded as a warning, not a pass. Every run also emits a runtime `page_gold_standard.json`/`.md` derived from actual checks and deck snapshots.
 
 `preview_kind=office_render_images_pdf_assembled` means the previews came from a real Office image renderer and `presentation.pdf` was assembled from those real page images. `pdf_assembled_from_real_office_rendered_images` is recorded in `checks.render.warnings` so it is not confused with a native vector PDF export.

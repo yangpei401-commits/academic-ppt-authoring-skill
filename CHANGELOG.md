@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0 — 2026-12-21
+
+- Runtime page-level gold standard: `page_gold_standard.json` and `page_gold_standard.md` are now generated for every run from the actual workorder, evidence map, checks, render and final deck snapshot, with per-slide claims, evidence anchors, expected numbers, visual bindings, notes, preview links and check flags; both are exposed in `result.json` and contract aliases.
+- Honest proxy export: when no Office renderer is available, the Pillow layout proxy also assembles a watermarked PDF (`layout_proxy_pdf_not_office_render`); it is explicitly labelled `preview_kind=layout_proxy_pdf` and never reported as a real Office render.
+- Renderer verification: real PDFs get `pdfinfo`/`pdffonts`/`pdftotext` post-render checks (page count, embedded fonts, extracted text pages), renderer attempt logs, and honest warning-only status when checks are unavailable.
+- Template robustness: invalid/unreadable templates fall back to a clean 16:9 deck with an explicit `template_fallback` record; template slot inventory and theme/font metadata are reported in `build_report.json`, `checks.json` and `result.json`.
+- Edit operations: `insert_slide`, `replace_image`, `reorder_slides`, `translate_slide` and `adapt_audience` are supported as explicit or structured ops; natural-language translation/audience requests without authored text remain `requires_authored_rewrite` instead of being guessed.
+- Content and visual quality: conservative binding of one real source table/chart to a content slide; charts support pie/axis labels/units/data labels; figures get alt text from captions; presenter notes cover more roles; review report adds title, bullet-count, notes, table-density and chart-axis checks.
+- Verification depth: claim fidelity adds unit, association-vs-causation and modality-strength warnings; numeric audit canonicalizes comma/percent/parenthetical forms; PDF table extraction drops caption/source chrome rows; source text is scanned for prompt-injection-like instructions without altering evidence.
+- Observability/security: extraction cache records hit/miss reason and extractor options in `result.json`; `stage_timings`, `tool_versions`, `renderer_attempts`, `warnings_summary`, `artifact_manifest.json` with checksums and `path_self_check` are emitted; `result.json` now includes `page_gold_standard`, `artifact_manifest`, `stage_timings`, `tool_versions`, `cache` and `warnings_summary`.
+- Contract validation now supports nested `oneOf`/`anyOf`/`allOf`, `pattern`, `minLength`/`maxLength`, `minimum`/`maximum`, `minItems`/`maxItems`, `const`, and top-level `additionalProperties:false`; AB metrics include page-gold, artifact, cache, render and edit-diff fields.
+- Expanded self-tests cover extended edit parsing, claim modality/units, contract keywords, runtime page gold, proxy PDF and a fake Office renderer; docs, versions and examples updated to 0.6.0.
+
 ## 0.5.0 — 2026-12-21
 
 - Native editable charts: the deterministic planner binds a `chart` from numeric columns of a real extracted source table when the task asks for a chart/plot; `pptx_kit` emits native column/line charts; `chart` categories/series are schema-checked and every plotted value is audited against the source table (`chart_value_not_in_source_table`); stdlib fallback preserves bound data as a native table with `chart_downgraded_to_table_in_fallback`.

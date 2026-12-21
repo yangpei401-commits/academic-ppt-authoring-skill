@@ -6,6 +6,9 @@
 | `task_md_missing` | `result.uncertainty` | `/input/task.md` absent; constraints inferred from case.json/filenames. |
 | `template_missing` | `partial_reasons` | Task/case references a template but none was found; bare 16:9 deck used and template inheritance unverified. |
 | `template_missing_fallback` | `partial_reasons` | Builder had to fall back to bare deck, only when a template was requested. |
+| `template_unusable_fallback` / `template_unusable_fallback_bare` | `partial_reasons` / `build_report.warnings` | Template existed but could not be opened; clean 16:9 deck used and `template_fallback` records the reason. |
+| `layout_proxy_pdf_not_office_render` / `preview_kind=layout_proxy_pdf` | `checks.render.warnings` / `render` | No Office renderer; previews and PDF are watermarked layout proxies, not real Office output. |
+| `pdf_font_not_embedded` / `rendered_page_count_mismatch` / `pdfinfo_page_count_mismatch` | `checks.render.warnings` | Post-render PDF checks found missing font embedding or page-count mismatch; inspect with a real renderer. |
 | `template_master_changed` | `partial_reasons` | Master/layout/theme part hash changed. Inspect `template_integrity` in `checks.json`. |
 | `edit_mode_without_starting_deck` | input warnings | Edit requested but no starting `.pptx` classified. Supply `--deck` or label the file clearly. |
 | `edit_ops_empty` | `partial_reasons` | Edit mode but no structured/parsed op. Starting deck preserved unchanged. |

@@ -24,8 +24,9 @@ if str(SCRIPT_DIR) not in sys.path:
 from planner import auto_plan, parse_edit_ops
 from prepare_authoring_packet import _packet_chunks
 from result_io import validate_output_contract
+from page_gold import build_page_gold, write_page_gold
 from validate_workorder import validate
-from verify_export import numeric_audit, verify_claim_grounding
+from verify_export import _proxy_previews, numeric_audit, verify_claim_grounding
 
 
 def _source_index() -> dict:
@@ -149,11 +150,106 @@ def _check_contract_validation() -> None:
     assert not rep2["passed"] and any(i["type"] == "contract_value_not_in_enum" for i in rep2["issues"]), rep2
 
 
+def _check_extended_edit_parser() -> None:
+    ops, unparsed = parse_edit_ops(
+        'Add a slide titled "Robustness check" with bullets "Sensitivity analysis" and "Bootstrap CI". '
+        'Replace the image on slide 2 with "figure2.png". Translate slide 3 to English please.'
+    )
+    assert any(o.get("op") == "insert_slide" and o.get("title") == "Robustness check" for o in ops), ops
+    assert any(o.get("op") == "replace_image" and o.get("path") == "figure2.png" for o in ops), ops
+    assert any("requires_authored_rewrite" in str(x) for x in unparsed), unparsed
+
+
+def _check_claim_modal_units() -> None:
+    evidence = [{"role": "claim", "quote": "Treatment was associated with a 2.4% reduction in risk at 12 months."}]
+    slides = [{"role": "result", "claim": "Treatment proves a 2.4% reduction; dose was 50 mg at 12 months.", "bullets": [], "evidence": evidence}]
+    types = {i["type"] for i in verify_claim_grounding({"slides": slides})["issues"]}
+    assert "claim_modality_stronger" in types, types
+    assert "claim_unit_not_in_evidence" in types, types
+    good = [{"role": "result", "claim": "Treatment was associated with a 2.4% reduction at 12 months.", "bullets": [], "evidence": evidence}]
+    assert verify_claim_grounding({"slides": good})["issue_count"] == 0, verify_claim_grounding({"slides": good})
+
+
+def _check_contract_extended() -> None:
+    contract = {"type": "object", "required": ["status", "items"], "additionalProperties": False, "properties": {
+        "status": {"type": "string", "pattern": "^(complete|partial)$"},
+        "items": {"type": "array", "minItems": 1, "items": {"oneOf": [
+            {"type": "string", "minLength": 2}, {"type": "object", "required": ["id"]}
+        ]}},
+    }}
+    good = {"status": "partial", "items": ["ok", {"id": 1}]}
+    rep = validate_output_contract(good, contract, ["status", "items"])
+    assert rep["passed"], rep
+    bad = {"status": "done", "items": [], "extra": 1}
+    rep2 = validate_output_contract(bad, contract, ["status", "items"])
+    types = {i["type"] for i in rep2["issues"]}
+    assert "contract_pattern_mismatch" in types and "contract_min_items" in types and "contract_additional_property" in types, types
+
+
+def _check_runtime_page_gold() -> None:
+    td = Path.cwd() / f"ppt_gold_check_{os.getpid()}"
+    shutil.rmtree(td, ignore_errors=True)
+    td.mkdir(parents=True, exist_ok=True)
+    try:
+        spec = {"case_id": "gold-check", "mode": "generate", "language": "en", "slide_count": 2}
+        si = _source_index()
+        w = {"title": "Gold check", "slides": [
+            {"id": "S1", "role": "title", "title": "Gold check", "claim": "", "bullets": [], "evidence": [], "notes": "title notes"},
+            {"id": "S2", "role": "result", "title": "Primary result", "claim": "The primary endpoint improved by 18.5%.",
+             "bullets": [], "evidence": [{"source_id": "p", "locator": "p.1", "quote": si["chunks"][0]["text"]}], "notes": "result notes"},
+        ]}
+        em = {"slides": [{"title": "Gold check"}, {"title": "Primary result", "claim": w["slides"][1]["claim"], "bullets": [], "evidence": w["slides"][1]["evidence"]}]}
+        checks = {"evidence": {"issues": []}, "numeric_audit": {"issues": []}, "claim_fidelity": {"issues": []}, "structural": {"issues": []}, "deck_consistency": {"issues": []}}
+        render = {"render_status": "proxy_only", "preview_files": [str(td / "preview-01.png"), str(td / "preview-02.png")], "pdf_page_count": 2}
+        gold, md_lines = build_page_gold(spec, w, em, checks, render, {"slides": [{"title": "Gold check"}, {"title": "Primary result", "text": "The primary endpoint improved by 18.5%."}]})
+        assert gold["slide_count"] == 2 and gold["summary"]["slides_with_preview"] == 2, gold["summary"]
+        assert "Slide 2: Primary result" in md_lines
+        g2, jp, mp = write_page_gold(td, spec, w, em, checks, render, {"slides": []})
+        assert Path(jp).exists() and Path(mp).exists() and g2["schema_version"] == "page-gold-standard/v1"
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _check_proxy_pdf_and_fake_office_render() -> None:
+    from pptx import Presentation
+    from verify_export import render_deck
+    td = Path.cwd() / f"ppt_render_check_{os.getpid()}"
+    shutil.rmtree(td, ignore_errors=True)
+    td.mkdir(parents=True, exist_ok=True)
+    try:
+        pptx_path = td / "one.pptx"
+        prs = Presentation()
+        s = prs.slides.add_slide(prs.slide_layouts[6])
+        tb = s.shapes.add_textbox(100000, 100000, 3000000, 500000)
+        tb.text_frame.text = "Render check slide"
+        prs.save(str(pptx_path))
+        files, kind, errs, pdf_path = _proxy_previews(pptx_path, td)
+        assert len(files) == 1 and kind == "layout_proxy_pdf" and Path(str(pdf_path)).exists() and not errs, (files, kind, errs, pdf_path)
+        # Fake Office renderer: writes one real PNG page per requested page.
+        fake = td / "fake_render.py"
+        fake.write_text(
+            "import argparse, pathlib\nfrom PIL import Image, ImageDraw\n"
+            "p=argparse.ArgumentParser(); p.add_argument('--input'); p.add_argument('--outdir'); p.add_argument('--name'); a=p.parse_args()\n"
+            "o=pathlib.Path(a.outdir); o.mkdir(parents=True, exist_ok=True)\n"
+            "im=Image.new('RGB',(960,540),'white'); d=ImageDraw.Draw(im); d.text((40,40),'FAKE OFFICE RENDER',fill='black')\n"
+            "im.save(o/'page-01.png')\n", encoding="utf-8")
+        os.environ["OFFICE_RENDERER_CMD"] = f'"{sys.executable}" "{fake}" --input "{{input}}" --outdir "{{outdir}}" --name "{{name}}"'
+        try:
+            rr = render_deck(pptx_path, td / "out", td / "work", 1, preferred_pdf_name="one.pdf")
+            assert rr["render_status"] == "rendered", rr
+            assert rr["preview_kind"] in {"office_render_images", "office_render_images_pdf_assembled"}, rr["preview_kind"]
+            assert len(rr["preview_files"]) == 1, rr["preview_files"]
+        finally:
+            os.environ.pop("OFFICE_RENDERER_CMD", None)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="also run the synthetic end-to-end smoke test")
     args = ap.parse_args()
-    checks = [_check_ops, _check_titles_and_notes, _check_claim_fidelity_and_numeric, _check_edited_claims, _check_packet_cap, _check_chart_binding_and_audit, _check_contract_validation]
+    checks = [_check_ops, _check_titles_and_notes, _check_claim_fidelity_and_numeric, _check_edited_claims, _check_packet_cap, _check_chart_binding_and_audit, _check_contract_validation, _check_extended_edit_parser, _check_claim_modal_units, _check_contract_extended, _check_runtime_page_gold, _check_proxy_pdf_and_fake_office_render]
     for fn in checks:
         fn()
         print(f"PASS {fn.__name__}")

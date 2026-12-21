@@ -9,19 +9,66 @@ import hashlib
 import json
 import os
 import re
+import sys
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+SKILL_VERSION = "0.6.0"
+SCHEMA_VERSION = "academic-slide-result/v1"
+EXTRACTOR_VERSION = "extract-0.6.0-table-figure-cache"
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def source_fingerprint(spec: dict[str, Any]) -> str:
-    """Content fingerprint of source inputs (templates/decks excluded)."""
+def extractor_options() -> dict[str, Any]:
+    """Options that affect extraction output and therefore cache validity."""
+    return {
+        "extractor_version": EXTRACTOR_VERSION,
+        "ocr_budget_sec": os.environ.get("PPT_OCR_BUDGET_SEC", "180"),
+        "render_budget_sec": os.environ.get("PPT_RENDER_BUDGET_SEC", "300"),
+        "allow_external_figures": os.environ.get("PPT_ALLOW_EXTERNAL_FIGURES", ""),
+    }
+
+
+def tool_versions() -> dict[str, str]:
+    out: dict[str, str] = {
+        "python": sys.version.split()[0],
+        "skill": SKILL_VERSION,
+        "extractor": EXTRACTOR_VERSION,
+    }
+    try:
+        from importlib import metadata
+        for pkg in ("python-pptx", "lxml", "Pillow", "python-docx", "pdfplumber"):
+            try:
+                out[pkg] = metadata.version(pkg)
+            except Exception:
+                out[pkg] = "unavailable"
+    except Exception:
+        pass
+    for name in ("pdftotext", "pdftoppm", "pdfinfo", "pdffonts", "tesseract", "soffice"):
+        try:
+            import shutil
+            out[name] = "found" if shutil.which(name) else "missing"
+        except Exception:
+            out[name] = "unknown"
+    return out
+
+
+def source_fingerprint(spec: dict[str, Any], extra: str | None = None) -> str:
+    """Content + extractor-version fingerprint of source inputs.
+
+    Templates and starting decks are intentionally excluded: changing a
+    workorder or a template should not force PDF/OCR extraction again.
+    """
     h = hashlib.sha256()
+    h.update(SKILL_VERSION.encode("utf-8"))
+    h.update(json.dumps(extractor_options(), ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    if extra:
+        h.update(str(extra).encode("utf-8"))
     paths: list[Path] = []
     for key in ("case_file", "task_file"):
         if spec.get(key):

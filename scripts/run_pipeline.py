@@ -26,7 +26,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from common import append_log, ensure_dir, now_iso, read_json, read_text, sha256_file, truncate_text, write_json, write_text
+from common import append_log, ensure_dir, now_iso, read_json, read_text, sha256_file, source_fingerprint, tool_versions, truncate_text, write_json, write_text
 from case_io import load_case
 from source_extract import extract_all
 from planner import auto_plan, normalize_ops, parse_edit_ops
@@ -44,36 +44,12 @@ from verify_export import (
 from result_io import build_result, write_result
 from resource_probe import probe_resources
 from review_report import build_review_report
+from page_gold import write_page_gold
 
 
 def _source_fingerprint(spec: dict[str, Any]) -> str:
-    """Content fingerprint for reusable source extraction (not templates/decks)."""
-    h = hashlib.sha256()
-    paths: list[Path] = []
-    for key in ("case_file", "task_file"):
-        if spec.get(key):
-            paths.append(Path(str(spec[key])))
-    for item in (spec.get("source_files") or []) + (spec.get("figure_files") or []):
-        p = item.get("path") if isinstance(item, dict) else item
-        if p:
-            paths.append(Path(str(p)))
-    seen: set[str] = set()
-    for p in sorted(paths, key=lambda x: str(x)):
-        try:
-            if not p.exists() or not p.is_file():
-                continue
-            key = str(p.resolve())
-            if key in seen:
-                continue
-            seen.add(key)
-            h.update(p.name.encode("utf-8", "ignore"))
-            h.update(str(p.stat().st_size).encode("ascii"))
-            with p.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                    h.update(chunk)
-        except Exception:
-            h.update(str(p).encode("utf-8", "ignore"))
-    return h.hexdigest()
+    """Content + extractor-version fingerprint for reusable extraction."""
+    return source_fingerprint(spec)
 
 # Prefer the full python-pptx implementation. If it is not installed (or the
 # fallback is explicitly forced for testing), use the standard-library OOXML
@@ -93,6 +69,53 @@ except Exception:
         structural_checks_xml as structural_checks_fallback,
     )
     USING_FALLBACK = True
+
+
+def _path_self_check(paths: dict[str, Any]) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for key, val in sorted(paths.items()):
+        if not isinstance(val, str) or not val:
+            continue
+        p = Path(val)
+        if key.endswith("_path") or key in {"editable_source", "export_artifact"}:
+            items.append({"key": key, "path": val, "exists": p.exists(), "is_file": p.is_file()})
+    missing = [x for x in items if not x["exists"]]
+    return {"checked": len(items), "missing": missing, "passed": not missing, "items": items}
+
+
+def _artifact_manifest(output_dir: Path) -> dict[str, Any]:
+    """Checksums of every real output file, used for independent review."""
+    files: list[dict[str, Any]] = []
+    try:
+        for p in sorted(output_dir.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            rel = p.relative_to(output_dir).as_posix()
+            if rel == "result.json":
+                continue
+            try:
+                files.append({
+                    "path": rel,
+                    "bytes": p.stat().st_size,
+                    "sha256": sha256_file(p),
+                    "role": ("deck" if p.suffix.lower() in {".pptx", ".potx", ".pptm"} else
+                             "pdf" if p.suffix.lower() == ".pdf" else
+                             "preview" if p.suffix.lower() in {".png", ".jpg", ".jpeg"} else
+                             "report"),
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return {
+        "schema_version": "artifact-manifest/v1",
+        "output_dir": str(output_dir),
+        "generated_at": now_iso(),
+        "file_count": len(files),
+        "total_bytes": sum(x["bytes"] for x in files),
+        "excluded": ["result.json", "artifact_manifest.json"],
+        "files": files,
+    }
 
 
 def _log(log_path: Path, msg: str) -> None:
@@ -342,8 +365,10 @@ def run(args: argparse.Namespace) -> int:
     t0 = time.time()
     source_index: dict[str, Any] = {"documents": [], "chunks": [], "tables": [], "warnings": [], "stats": {}}
     figure_index: dict[str, Any] = {"figures": [], "warnings": []}
+    cache_info: dict[str, Any] = {"fingerprint": None, "reused": False, "hit": False, "reason": "not_run"}
     try:
         fingerprint = _source_fingerprint(spec)
+        cache_info.update({"fingerprint": fingerprint, "key": fingerprint[:16]})
         fp_path = work_dir / "extract_fingerprint.txt"
         src_path = work_dir / "source_index.json"
         fig_path = work_dir / "figure_index.json"
@@ -358,15 +383,19 @@ def run(args: argparse.Namespace) -> int:
             except Exception:
                 reused = False
         if reused:
+            cache_info.update({"reused": True, "hit": True, "reason": "fingerprint_match"})
             _log(log_path, f"STEP extract_sources reused fingerprint={fingerprint[:12]} chunks={len(source_index.get('chunks', []))} figures={len(figure_index.get('figures', []))}")
         else:
             source_index, figure_index = extract_all(spec, work_dir)
             fp_path.write_text(fingerprint + "\n", encoding="utf-8")
+            cache_info.update({"reused": False, "hit": False, "reason": "miss_or_disabled"})
             _log(log_path, f"STEP extract_sources ok documents={len(source_index.get('documents', []))} chunks={len(source_index.get('chunks', []))} figures={len(figure_index.get('figures', []))}")
     except Exception as exc:
+        cache_info.update({"reused": False, "hit": False, "reason": f"error:{exc}"})
         fatal_errors.append(f"extract_sources failed: {exc}")
         _log(log_path, f"STEP extract_sources ERROR {exc}")
     stage_times["extract_sources"] = round(time.time() - t0, 2)
+    cache_info["extract_seconds"] = stage_times["extract_sources"]
 
     # 3) Workorder: organizer artifact > explicit workorder > resume > deterministic planner.
     t0 = time.time()
@@ -696,6 +725,9 @@ def run(args: argparse.Namespace) -> int:
             "used": build_info.get("template_used"),
             "master_unchanged": build_info.get("template_master_unchanged"),
             "integrity": build_info.get("template_integrity"),
+            "fallback": build_info.get("template_fallback") or {},
+            "theme": build_info.get("theme") or {},
+            "slots": build_info.get("slots") or [],
         },
         "edit": {
             "ops": build_info.get("ops") or [],
@@ -731,11 +763,52 @@ def run(args: argparse.Namespace) -> int:
         "template_path": build_info.get("template_path"),
         "template_master_unchanged": build_info.get("template_master_unchanged"),
         "template_integrity": build_info.get("template_integrity"),
+        "template_fallback": build_info.get("template_fallback") or {},
+        "theme": build_info.get("theme") or {},
         "slide_count": build_info.get("slide_count"),
         "layout_usage": build_info.get("layout_usage"),
+        "slots": build_info.get("slots") or [],
         "warnings": build_info.get("warnings"),
         "ops": build_info.get("ops"),
     })
+    page_gold: dict[str, Any] = {}
+    try:
+        page_gold, gold_json, gold_md = write_page_gold(
+            output_dir, spec, workorder, evidence_map, pre_checks, render, final_snapshot,
+        )
+        paths["page_gold_standard_path"] = gold_json
+        paths["page_gold_standard_md_path"] = gold_md
+        pre_checks["page_gold_summary"] = page_gold.get("summary")
+        write_json(output_dir / "checks.json", pre_checks)
+        _log(log_path, f"STEP page_gold_standard slides={page_gold.get('slide_count')} status={page_gold.get('summary', {}).get('status')}")
+    except Exception as exc:
+        _log(log_path, f"STEP page_gold_standard ERROR {exc}")
+    try:
+        manifest = _artifact_manifest(output_dir)
+        path_check = _path_self_check(paths)
+        manifest["path_self_check"] = path_check
+        manifest_path = output_dir / "artifact_manifest.json"
+        write_json(manifest_path, manifest)
+        paths["artifact_manifest_path"] = str(manifest_path)
+        pre_checks["artifact_path_self_check"] = path_check
+        write_json(output_dir / "checks.json", pre_checks)
+        _log(log_path, f"STEP artifact_manifest files={manifest.get('file_count')} bytes={manifest.get('total_bytes')} paths_ok={path_check.get('passed')}")
+    except Exception as exc:
+        _log(log_path, f"STEP artifact_manifest ERROR {exc}")
+    warnings_summary = {
+        "build": list(build_info.get("warnings") or []),
+        "render": list(render.get("warnings") or []),
+        "extraction": list(source_index.get("warnings") or []),
+        "figure": list(figure_index.get("warnings") or []),
+        "review": list(review_report.get("warnings") or []),
+    }
+    diagnostics = {
+        "stage_timings": dict(stage_times),
+        "tool_versions": tool_versions(),
+        "cache": cache_info,
+        "renderer_attempts": render.get("attempts") or render.get("renderer_attempts") or [],
+        "warnings_summary": warnings_summary,
+    }
 
     result = build_result(
         spec=spec,
@@ -755,6 +828,7 @@ def run(args: argparse.Namespace) -> int:
         deck_consistency=deck_consistency,
         review_report=review_report,
         resources=resources,
+        diagnostics=diagnostics,
     )
     write_result(output_dir, result)
     _log(log_path, f"FINISH status={result.get('status')} wall_seconds={round(time.time() - t_start, 2)}")
@@ -789,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--language", default="auto", help="auto|en|zh or language tag")
     parser.add_argument("--no-render", action="store_true", help="Skip Office/PDF rendering (debug only; status becomes partial)")
     parser.add_argument("--reuse-extraction", dest="reuse_extraction", action="store_true", default=True, help="Reuse source_index/figure_index when input fingerprint matches (default: on)")
-    parser.add_argument("--no-reuse-extraction", dest="reuse_extraction", action="store_false", help="Force re-extraction from input sources")
+    parser.add_argument("--no-reuse-extraction", dest="reuse_extraction", action="store_false", default=True, help="Force re-extraction from input sources")
     args = parser.parse_args(argv)
     try:
         return run(args)

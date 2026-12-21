@@ -68,6 +68,10 @@ def _expected_types(schema: Any) -> set[str]:
             return {t}
         if isinstance(t, list):
             return {str(x) for x in t}
+        if isinstance(schema.get("properties"), dict) or isinstance(schema.get("required"), list):
+            return {"object"}
+        if "items" in schema:
+            return {"array"}
         return set()
     if isinstance(schema, str):
         low = schema.lower()
@@ -103,7 +107,7 @@ def _value_type(value: Any) -> str:
 
 
 def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[dict[str, Any]], depth: int = 0) -> int:
-    if depth > 4 or schema is None:
+    if depth > 8 or schema is None:
         return 0
     checked = 0
     if isinstance(schema, str):
@@ -114,7 +118,27 @@ def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[di
             if actual not in types and not (actual == "number" and "integer" in types):
                 issues.append({"type": "contract_type_mismatch", "path": path, "expected": sorted(types), "actual": actual, "severity": "error"})
         return checked
-    if isinstance(schema, dict) and value is not None:
+    if isinstance(schema, dict):
+        # Composition keywords are evaluated as independent branches; a value
+        # passes if at least one branch passes (oneOf/anyOf) or all (allOf).
+        for comp in ("allOf", "anyOf", "oneOf"):
+            branches = schema.get(comp)
+            if isinstance(branches, list) and branches:
+                if comp == "allOf":
+                    for bi, branch in enumerate(branches):
+                        checked += _validate_against_schema(value, branch, path, issues, depth + 1)
+                else:
+                    branch_issues: list[list[dict[str, Any]]] = []
+                    for branch in branches:
+                        bi_issues: list[dict[str, Any]] = []
+                        checked += _validate_against_schema(value, branch, path, bi_issues, depth + 1)
+                        branch_issues.append(bi_issues)
+                    if not any(not any(i.get("severity") == "error" for i in bi) for bi in branch_issues):
+                        issues.append({"type": f"contract_{comp}_failed", "path": path, "severity": "error"})
+        if value is None:
+            if "nullable" in schema and not schema.get("nullable"):
+                issues.append({"type": "contract_null_not_allowed", "path": path, "severity": "warning"})
+            return checked
         types = _expected_types(schema)
         if types:
             checked += 1
@@ -122,9 +146,27 @@ def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[di
             ok = actual in types or (actual == "number" and "integer" in types) or (actual == "integer" and "number" in types)
             if not ok:
                 issues.append({"type": "contract_type_mismatch", "path": path, "expected": sorted(types), "actual": actual, "severity": "error"})
+        if "const" in schema and value != schema.get("const"):
+            issues.append({"type": "contract_const_mismatch", "path": path, "severity": "error"})
         enum = schema.get("enum")
         if isinstance(enum, list) and value not in enum:
             issues.append({"type": "contract_value_not_in_enum", "path": path, "severity": "error"})
+        if isinstance(value, str):
+            if isinstance(schema.get("pattern"), str):
+                try:
+                    if re.search(schema["pattern"], value) is None:
+                        issues.append({"type": "contract_pattern_mismatch", "path": path, "severity": "error"})
+                except Exception:
+                    pass
+            if isinstance(schema.get("minLength"), int) and len(value) < schema["minLength"]:
+                issues.append({"type": "contract_min_length", "path": path, "severity": "error"})
+            if isinstance(schema.get("maxLength"), int) and len(value) > schema["maxLength"]:
+                issues.append({"type": "contract_max_length", "path": path, "severity": "error"})
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(schema.get("minimum"), (int, float)) and value < schema["minimum"]:
+                issues.append({"type": "contract_minimum", "path": path, "severity": "error"})
+            if isinstance(schema.get("maximum"), (int, float)) and value > schema["maximum"]:
+                issues.append({"type": "contract_maximum", "path": path, "severity": "error"})
         if isinstance(value, dict):
             req = schema.get("required")
             if isinstance(req, list):
@@ -136,9 +178,24 @@ def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[di
                 for k, sub in props.items():
                     if k in value:
                         checked += _validate_against_schema(value[k], sub, f"{path}.{k}", issues, depth + 1)
-        if isinstance(value, list) and isinstance(schema.get("items"), dict):
-            for i, item in enumerate(value[:20]):
-                checked += _validate_against_schema(item, schema["items"], f"{path}[{i}]", issues, depth + 1)
+                if schema.get("additionalProperties") is False:
+                    for k in value:
+                        if k not in props:
+                            issues.append({"type": "contract_additional_property", "path": f"{path}.{k}", "severity": "warning"})
+            if isinstance(schema.get("minProperties"), int) and len(value) < schema["minProperties"]:
+                issues.append({"type": "contract_min_properties", "path": path, "severity": "error"})
+        if isinstance(value, list):
+            if isinstance(schema.get("minItems"), int) and len(value) < schema["minItems"]:
+                issues.append({"type": "contract_min_items", "path": path, "severity": "error"})
+            if isinstance(schema.get("maxItems"), int) and len(value) > schema["maxItems"]:
+                issues.append({"type": "contract_max_items", "path": path, "severity": "error"})
+            if isinstance(schema.get("items"), dict):
+                for i, item in enumerate(value[:30]):
+                    checked += _validate_against_schema(item, schema["items"], f"{path}[{i}]", issues, depth + 1)
+            elif isinstance(schema.get("items"), list):
+                for i, sub in enumerate(schema["items"][:30]):
+                    if i < len(value):
+                        checked += _validate_against_schema(value[i], sub, f"{path}[{i}]", issues, depth + 1)
     return checked
 
 
@@ -149,6 +206,11 @@ def validate_output_contract(result: dict[str, Any], contract: Any, keys: list[s
         for k in contract["required"]:
             if isinstance(k, str) and k not in result:
                 issues.append({"type": "contract_required_key_missing", "path": k, "severity": "error"})
+    if isinstance(contract, dict) and contract.get("additionalProperties") is False:
+        props = contract.get("properties") if isinstance(contract.get("properties"), dict) else {}
+        for k in result:
+            if k not in props:
+                issues.append({"type": "contract_additional_property", "path": k, "severity": "warning"})
     for key in keys:
         if key not in result:
             issues.append({"type": "contract_key_missing", "path": key, "severity": "error"})
@@ -165,6 +227,15 @@ def map_contract_key(key: str, contract: Any, ctx: dict[str, Any]) -> tuple[Any,
     wants_path = _wants_path(desc) or nk.endswith("path")
     wants_list = _wants_list(desc)
     wants_obj = _wants_object(desc)
+    key_schema = _schema_for_key(contract, key)
+    if isinstance(key_schema, dict):
+        st = key_schema.get("type")
+        if isinstance(st, str) and st == "object":
+            wants_obj = True
+        elif isinstance(st, str) and st == "array":
+            wants_list = True
+        elif isinstance(st, str) and st == "string" and "path" in nk:
+            wants_path = True
 
     def path_or_obj(path_val: str | None, obj_val: Any) -> tuple[Any, str]:
         if wants_path:
@@ -189,6 +260,17 @@ def map_contract_key(key: str, contract: Any, ctx: dict[str, Any]) -> tuple[Any,
         return ctx.get("export_artifact"), "export_artifact_path"
     if any(tok in nk for tok in ("contentmap", "evidencemap", "pagemap", "slidemap", "evidence", "pageevidence", "slideevidence", "citationmap", "sourcemap")):
         return path_or_obj(ctx.get("content_map_path"), ctx.get("content_map"))
+    if any(tok in nk for tok in ("pagegold", "goldstandard", "pagespec", "slidegold", "goldenstandard")):
+        return path_or_obj(ctx.get("page_gold_standard_path"), ctx.get("page_gold_standard"))
+    if any(tok in nk for tok in ("artifactmanifest", "manifest", "artifactindex", "filemanifest")):
+        return path_or_obj(ctx.get("artifact_manifest_path"), ctx.get("artifact_manifest"))
+    if any(tok in nk for tok in ("observability", "diagnostics", "stagetiming", "toolversion", "runtimeprofile")):
+        return {
+            "stage_timings": ctx.get("stage_timings") or {},
+            "tool_versions": ctx.get("tool_versions") or {},
+            "cache": ctx.get("cache") or {},
+            "renderer_attempts": ctx.get("renderer_attempts") or [],
+        }, "observability_object"
     if nk in {"limitations", "limitation", "caveats"}:
         return ctx.get("limitations") or ctx.get("uncertainty"), "limitations_list"
     if any(tok in nk for tok in ("qualityreport", "reviewreport", "selfreview", "review")):
@@ -287,8 +369,10 @@ def build_result(
     deck_consistency: dict[str, Any] | None = None,
     review_report: dict[str, Any] | None = None,
     resources: dict[str, Any] | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     output_dir = Path(output_dir)
+    diagnostics = diagnostics or {}
     fatal_errors = fatal_errors or []
     op_results = op_results or build_info.get("ops") or []
     deck_consistency = deck_consistency or {"checked": 0, "issue_count": 0, "passed": True, "issues": []}
@@ -332,6 +416,8 @@ def build_result(
         partial_reasons.append("template_missing")
     if spec.get("template_requested") and any("template_missing" in w for w in build_warnings):
         partial_reasons.append("template_missing_fallback")
+    if build_info.get("template_fallback"):
+        partial_reasons.append("template_unusable_fallback")
     if any("figure_missing" in w or "figure_insert_failed" in w for w in build_warnings):
         partial_reasons.append("figure_insert_issue")
     if spec.get("mode") == "edit" and spec.get("starting_deck_path") is None:
@@ -378,13 +464,15 @@ def build_result(
 
     uncertainties: list[str] = []
     if render.get("render_status") == "proxy_only":
-        uncertainties.append("No Office renderer was available; no PDF was produced, and preview PNGs are labelled layout proxies rather than real Office renders.")
+        uncertainties.append("No Office renderer was available; only clearly labelled layout-proxy PNGs and a watermarked layout proxy PDF were produced, not a real Office render.")
     elif render.get("render_status") in {"pdf_rendered_preview_missing", "render_unavailable"}:
         uncertainties.append(f"Export/preview is incomplete: render_status={render.get('render_status')}.")
     if render.get("warnings"):
         uncertainties.extend(render["warnings"])
     if spec.get("template_requested") and not spec.get("template_path") and spec.get("mode") == "generate":
         uncertainties.append("No target template was found; a bare 16:9 editable deck was used, so template layout inheritance could not be verified.")
+    if build_info.get("template_fallback"):
+        uncertainties.append("The supplied template could not be opened; a clean 16:9 deck was used and the fallback is recorded in template_fallback.")
     if spec.get("mode") == "edit" and not op_results:
         uncertainties.append("No structured or parseable edit operation was found; the starting deck was preserved unchanged.")
     if unparsed_ops:
@@ -435,6 +523,11 @@ def build_result(
         "deck_consistency": deck_consistency,
         "claim_fidelity": claim_fidelity,
         "review_report": review_report.get("summary") or {},
+        "page_gold": (read_json(paths.get("page_gold_standard_path"), {}) if paths.get("page_gold_standard_path") else {}).get("summary") or {},
+        "artifact_manifest": {
+            "path": paths.get("artifact_manifest_path"),
+            "file_count": (read_json(paths.get("artifact_manifest_path"), {}) if paths.get("artifact_manifest_path") else {}).get("file_count"),
+        },
         "resources": {"found": resources.get("found"), "path": resources.get("path"), "warnings": resources.get("warnings") or []},
         "render": {
             "render_status": render.get("render_status"),
@@ -442,6 +535,8 @@ def build_result(
             "renderer_manifest": render.get("renderer_manifest") or {},
             "pdf_path": render.get("pdf_path"),
             "pdf_page_count": render.get("pdf_page_count"),
+            "pdf_quality": render.get("pdf_quality") or {},
+            "is_real_office_render": str(render.get("render_status") or "") in {"rendered", "rendered_with_warnings", "pdf_rendered_preview_missing"} and "proxy" not in str(render.get("preview_kind") or ""),
             "preview_count": len(render.get("preview_files") or []),
             "preview_kind": render.get("preview_kind"),
             "errors": render_errors,
@@ -452,6 +547,8 @@ def build_result(
             "used": build_info.get("template_used"),
             "master_unchanged": build_info.get("template_master_unchanged"),
             "integrity": build_info.get("template_integrity"),
+            "theme": build_info.get("theme") or {},
+            "slots": build_info.get("slots") or [],
         },
         "edit": {
             "ops_total": len(op_results),
@@ -508,16 +605,24 @@ def build_result(
         "used": build_info.get("template_used"),
         "master_unchanged": build_info.get("template_master_unchanged"),
         "integrity": build_info.get("template_integrity"),
+        "fallback": build_info.get("template_fallback") or {},
+        "theme": build_info.get("theme") or {},
+        "slots": build_info.get("slots") or [],
     }
     render_summary = {
         "status": render.get("render_status"),
         "pdf": render.get("pdf_path"),
         "preview_kind": render.get("preview_kind"),
+        "preview_method": render.get("preview_method"),
+        "pdf_quality": render.get("pdf_quality") or {},
+        "is_real_office_render": str(render.get("render_status") or "") in {"rendered", "rendered_with_warnings", "pdf_rendered_preview_missing"} and "proxy" not in str(render.get("preview_kind") or ""),
         "previews": render.get("preview_files") or [],
         "errors": render_errors,
         "warnings": render_warnings,
     }
 
+    page_gold = read_json(paths.get("page_gold_standard_path"), {}) if paths.get("page_gold_standard_path") else {}
+    artifact_manifest = read_json(paths.get("artifact_manifest_path"), {}) if paths.get("artifact_manifest_path") else {}
     ctx = {
         "case_id": spec.get("case_id"),
         "status": status,
@@ -532,6 +637,15 @@ def build_result(
         "export_artifact": paths.get("export_artifact") or render.get("pdf_path"),
         "content_map": evidence_map,
         "content_map_path": paths.get("content_map_path"),
+        "page_gold_standard": page_gold,
+        "page_gold_standard_path": paths.get("page_gold_standard_path"),
+        "artifact_manifest": artifact_manifest,
+        "artifact_manifest_path": paths.get("artifact_manifest_path"),
+        "stage_timings": diagnostics.get("stage_timings") or {},
+        "tool_versions": diagnostics.get("tool_versions") or {},
+        "cache": diagnostics.get("cache") or {},
+        "renderer_attempts": diagnostics.get("renderer_attempts") or [],
+        "warnings_summary": diagnostics.get("warnings_summary") or {},
         "compliance_checks": checks,
         "exceptions": exceptions,
         "uncertainty": uncertainties,
@@ -586,6 +700,16 @@ def build_result(
         "content_map": paths.get("content_map_path") or evidence_map,
         "content_map_path": paths.get("content_map_path"),
         "content_map_data": evidence_map,
+        "page_gold_standard": ctx["page_gold_standard"],
+        "page_gold_standard_path": ctx["page_gold_standard_path"],
+        "artifact_manifest": ctx["artifact_manifest"],
+        "artifact_manifest_path": ctx["artifact_manifest_path"],
+        "stage_timings": ctx["stage_timings"],
+        "tool_versions": ctx["tool_versions"],
+        "cache": ctx["cache"],
+        "renderer_attempts": ctx["renderer_attempts"],
+        "warnings_summary": ctx["warnings_summary"],
+        "skill_version": "0.6.0",
         "compliance_checks": checks,
         "exceptions": exceptions,
         "uncertainty": uncertainties,

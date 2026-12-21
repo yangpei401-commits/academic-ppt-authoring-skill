@@ -16,7 +16,7 @@
 ## 能力边界（不冒充）
 
 - 本 Skill **不从无源像素重绘数据图**、不做 OCR 造数、不自动补造缺失实验值；只插入源文件中可定位的真实图像、表格、页裁图，以及从真实源表数值列生成的、逐值可审计的原生图表。
-- 无 Office/LibreOffice 渲染器时仅输出明确水印的 Pillow 布局代理图，`render_status=proxy_only`，不声称 PDF 已生成。
+- 无 Office/LibreOffice 渲染器时仅输出明确水印的 Pillow 布局代理图和带 `LAYOUT PROXY` 水印的代理 PDF（`preview_kind=layout_proxy_pdf`），`render_status=proxy_only`，不声称完成真实 Office 渲染。
 - 无法从 `case.json`/`task.md` 确定页数时默认 8 页并记录来源；不把默认值伪装成任务要求。
 - `evidence.quote` 必须能在提取文本中逐字定位；PDF 是纯扫描件且 OCR 不可用时，明确记录 `ocr_unavailable`/`pdf_text_empty`，不臆造文本。
 - `python-pptx` 不可用时走纯标准库 OOXML 降级；仍产出可编辑 PPTX 和原生表格，绑定的图表以原生数据表保留并明确记录 `chart_downgraded_to_table_in_fallback`；复杂动画、SmartArt 与主题级特效不保证保留。

@@ -174,10 +174,18 @@ def theme_style(prs: Presentation) -> dict[str, Any]:
         ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
         latin = root.find(".//a:majorFont/a:latin", ns)
         ea = root.find(".//a:majorFont/a:ea", ns)
+        minor_latin = root.find(".//a:minorFont/a:latin", ns)
+        minor_ea = root.find(".//a:minorFont/a:ea", ns)
         if latin is not None and latin.get("typeface"):
             style["latin_font"] = latin.get("typeface")
         if ea is not None and ea.get("typeface"):
             style["ea_font"] = ea.get("typeface")
+        if minor_latin is not None and minor_latin.get("typeface"):
+            style["body_latin_font"] = minor_latin.get("typeface")
+        if minor_ea is not None and minor_ea.get("typeface"):
+            style["body_ea_font"] = minor_ea.get("typeface")
+        if root.get("name"):
+            style["theme_name"] = root.get("name")
         accent = root.find(".//a:clrScheme/a:accent1/a:srgbClr", ns)
         if accent is not None and accent.get("val"):
             val = accent.get("val")
@@ -189,6 +197,26 @@ def theme_style(prs: Presentation) -> dict[str, Any]:
     except Exception:
         pass
     return style
+
+
+def style_summary(style: dict[str, Any]) -> dict[str, Any]:
+    def col(v: Any) -> str:
+        try:
+            return str(v)
+        except Exception:
+            return ""
+    return {
+        "theme_name": style.get("theme_name") or "",
+        "latin_font": style.get("latin_font") or "",
+        "ea_font": style.get("ea_font") or "",
+        "body_latin_font": style.get("body_latin_font") or style.get("latin_font") or "",
+        "body_ea_font": style.get("body_ea_font") or style.get("ea_font") or "",
+        "accent": col(style.get("accent")),
+        "text": col(style.get("text")),
+        "bg": col(style.get("bg")),
+        "title_size": style.get("title_size"),
+        "body_size": style.get("body_size"),
+    }
 
 
 def _layout_profile(layout: Any) -> dict[str, Any]:
@@ -223,6 +251,24 @@ def _layout_profile(layout: Any) -> dict[str, Any]:
         "body_count": body_count,
         "is_blank": not (has_title or has_subtitle or has_picture or body_count),
     }
+
+
+def _slot_inventory(prs: Presentation) -> list[dict[str, Any]]:
+    """Record template layouts/placeholders for template-slot review."""
+    out: list[dict[str, Any]] = []
+    try:
+        for li, layout in enumerate(prs.slide_layouts):
+            names = []
+            for ph in layout.placeholders:
+                try:
+                    t = str(ph.placeholder_format.type)
+                except Exception:
+                    t = "unknown"
+                names.append({"name": getattr(ph, "name", ""), "type": t})
+            out.append({"index": li, "name": getattr(layout, "name", ""), "placeholders": names})
+    except Exception:
+        pass
+    return out
 
 
 def _choose_layout(prs: Presentation, hint: str, used: dict[int, int], force_blank: bool = False) -> tuple[Any, dict[str, Any]]:
@@ -449,7 +495,7 @@ def _write_content(shape: Any, claim: str, bullets: list[str], style: dict[str, 
     return fit
 
 
-def _add_picture_fit(slide: Any, path: str | os.PathLike[str], rect: tuple[int, int, int, int]) -> Any | None:
+def _add_picture_fit(slide: Any, path: str | os.PathLike[str], rect: tuple[int, int, int, int], alt: str | None = None) -> Any | None:
     left, top, width, height = rect
     if width <= 0 or height <= 0 or not Path(path).exists():
         return None
@@ -465,6 +511,12 @@ def _add_picture_fit(slide: Any, path: str | os.PathLike[str], rect: tuple[int, 
             pic.height = int(pic.height * ratio)
         pic.left = int(left + (width - pic.width) / 2)
         pic.top = int(top + (height - pic.height) / 2)
+        if alt:
+            try:
+                cNvPr = pic._element.nvPicPr.cNvPr
+                cNvPr.set("descr", normalize_ws(str(alt))[:500])
+            except Exception:
+                pass
         return pic
     except Exception:
         return None
@@ -511,7 +563,9 @@ def _add_chart(slide: Any, rect: tuple[int, int, int, int], chart_obj: dict[str,
                 values += [0.0] * (len(categories) - len(values))
             data.add_series(str(s.get("name") or "Series"), values[:len(categories)])
         kind = str(chart_obj.get("kind") or "column").lower()
-        if kind == "line":
+        if kind == "pie":
+            ctype = XL_CHART_TYPE.PIE
+        elif kind == "line":
             ctype = XL_CHART_TYPE.LINE_MARKERS
         elif kind == "bar":
             ctype = XL_CHART_TYPE.BAR_CLUSTERED
@@ -540,6 +594,36 @@ def _add_chart(slide: Any, rect: tuple[int, int, int, int], chart_obj: dict[str,
             chart.value_axis.has_major_gridlines = True
         except Exception:
             pass
+        try:
+            x_title = str(chart_obj.get("x_axis") or "")
+            if x_title:
+                chart.category_axis.has_title = True
+                chart.category_axis.axis_title.text_frame.text = x_title
+                for p in chart.category_axis.axis_title.text_frame.paragraphs:
+                    for run in p.runs:
+                        run.font.size = Pt(9.5)
+            y_title = str(chart_obj.get("y_axis") or "")
+            if y_title:
+                chart.value_axis.has_title = True
+                chart.value_axis.axis_title.text_frame.text = y_title
+                for p in chart.value_axis.axis_title.text_frame.paragraphs:
+                    for run in p.runs:
+                        run.font.size = Pt(9.5)
+            if chart_obj.get("number_format"):
+                chart.value_axis.tick_labels.number_format = str(chart_obj.get("number_format"))
+                try:
+                    chart.value_axis.tick_labels.number_format_is_linked = False
+                except Exception:
+                    pass
+            if chart_obj.get("data_labels"):
+                plot = chart.plots[0]
+                plot.has_data_labels = True
+                try:
+                    plot.data_labels.font.size = Pt(8.5)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         return gframe
     except Exception:
         return None
@@ -562,7 +646,7 @@ def _ph_name(shape: Any) -> str:
 
 
 def _is_named_body(shape: Any) -> bool:
-    return any(k in _ph_name(shape) for k in ("content", "body", "text placeholder", "main content", "正文", "内容"))
+    return any(k in _ph_name(shape) for k in ("content", "body", "text placeholder", "main content", "takeaway", "key message", "bullet", "正文", "内容", "要点"))
 
 
 def _slide_title_text(slide: Any) -> str:
@@ -933,7 +1017,7 @@ def _populate_slide(
             info["warnings"].append("figure_path_outside_allowed_roots")
             fig_path = ""
         if image_rect and fig_path and Path(fig_path).exists():
-            pic = _add_picture_fit(slide, fig_path, _rect_within(image_rect, slide_w, slide_h))
+            pic = _add_picture_fit(slide, fig_path, _rect_within(image_rect, slide_w, slide_h), alt=str(figure.get("caption") or figure.get("locator") or "Source figure"))
             if pic is None:
                 info["warnings"].append("figure_insert_failed")
             else:
@@ -1059,18 +1143,31 @@ def build_generate(spec: dict[str, Any], plan: dict[str, Any], source_index: dic
     plan, pad_warn = _pad_plan_slides(plan, target, exact, spec, source_index)
     warnings.extend(pad_warn)
 
+    template_fallback: dict[str, Any] = {}
     if template_used:
-        prs = Presentation(str(template_path))
-        before_hashes = package_hashes(template_path)
-        # Delete sample slides; master/layouts/theme stay untouched.
-        sld_ids = prs.slides._sldIdLst
-        for sld_id in list(sld_ids):
-            r_id = sld_id.get(qn("r:id"))
-            try:
-                prs.part.drop_rel(r_id)
-            except Exception:
-                pass
-            sld_ids.remove(sld_id)
+        try:
+            prs = Presentation(str(template_path))
+            before_hashes = package_hashes(template_path)
+            # Delete sample slides; master/layouts/theme stay untouched.
+            sld_ids = prs.slides._sldIdLst
+            for sld_id in list(sld_ids):
+                r_id = sld_id.get(qn("r:id"))
+                try:
+                    prs.part.drop_rel(r_id)
+                except Exception:
+                    pass
+                sld_ids.remove(sld_id)
+        except Exception as exc:
+            # A corrupt or unsupported template must not kill the whole run:
+            # build a clean 16:9 deck and report the fallback explicitly.
+            warnings.append(f"template_unusable_fallback_bare:{type(exc).__name__}:{exc}")
+            template_fallback = {"from": str(template_path), "reason": f"{type(exc).__name__}: {exc}"}
+            template_path = None
+            template_used = False
+            prs = Presentation()
+            prs.slide_width = Inches(13.333)
+            prs.slide_height = Inches(7.5)
+            before_hashes = {}
     else:
         prs = Presentation()
         prs.slide_width = Inches(13.333)
@@ -1079,6 +1176,7 @@ def build_generate(spec: dict[str, Any], plan: dict[str, Any], source_index: dic
         warnings.append("template_missing_using_bare_16x9_deck" if spec.get("template_requested") else "bare_16x9_deck_used")
 
     style = theme_style(prs)
+    slide_inventory = _slot_inventory(prs)
     used_layouts: dict[int, int] = {}
     slides = plan.get("slides") or []
     total = len(slides)
@@ -1106,8 +1204,11 @@ def build_generate(spec: dict[str, Any], plan: dict[str, Any], source_index: dic
         "template_used": template_used,
         "template_integrity": template_diff,
         "template_master_unchanged": bool(template_diff.get("unchanged", True)) if template_used else None,
+        "template_fallback": template_fallback,
+        "theme": style_summary(style),
         "slide_count": len(prs.slides),
         "slides": slide_infos,
+        "slots": slide_inventory,
         "layout_usage": {str(k): v for k, v in used_layouts.items()},
         "warnings": warnings,
         "plan_slide_count": total,
@@ -1282,6 +1383,19 @@ def _move_slide(prs: Presentation, from_idx: int, to_idx: int) -> bool:
         sld_ids.append(elem)
     else:
         sld_ids.insert(insert_at, elem)
+    return True
+
+
+def _reorder_slides(prs: Presentation, order: list[int]) -> bool:
+    sld_ids = prs.slides._sldIdLst
+    items = list(sld_ids)
+    n = len(items)
+    if n == 0 or len(order) != n or sorted(order) != list(range(1, n + 1)):
+        return False
+    for item in list(sld_ids):
+        sld_ids.remove(item)
+    for idx in order:
+        sld_ids.append(items[idx - 1])
     return True
 
 
@@ -1483,6 +1597,22 @@ def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str
                 results.append(res)
                 continue
 
+            if name == "reorder_slides":
+                order = op.get("order") or op.get("slides_order")
+                if isinstance(order, list):
+                    try:
+                        order = [int(x) for x in order]
+                    except Exception:
+                        order = []
+                if _reorder_slides(prs, order):
+                    res["status"] = "completed"
+                    res["detail"] = "slides_reordered"
+                    res["order"] = order
+                else:
+                    res["detail"] = "invalid_or_incomplete_order"
+                results.append(res)
+                continue
+
             if name == "insert_slide":
                 ok, detail, new_idx = _insert_slide_from_op(prs, op, style, spec, template_used, used_layouts)
                 res["status"] = "completed" if ok else "failed"
@@ -1511,7 +1641,32 @@ def apply_edit_ops(prs: Presentation, ops: list[dict[str, Any]], style: dict[str
                 continue
             before = _slide_text_before(slide)
 
-            if name == "set_claim":
+            if name in {"translate_slide", "adapt_audience"}:
+                title_t = op.get("title")
+                claim_t = op.get("claim") or op.get("text")
+                bullets_t = op.get("bullets")
+                notes_t = op.get("notes")
+                if not any([title_t, claim_t, bullets_t, notes_t]):
+                    res["detail"] = "requires_authored_rewrite: provide title/claim/bullets/notes explicitly"
+                else:
+                    changed = []
+                    if title_t:
+                        _set_title_shape_text(slide, str(title_t), style, prs, force_name=not template_used)
+                        changed.append("title")
+                    if claim_t:
+                        _set_claim_on_slide(prs, slide, str(claim_t), style, force_name=not template_used)
+                        changed.append("claim")
+                    if isinstance(bullets_t, list) and bullets_t:
+                        _set_bullets_on_slide(prs, slide, [str(b) for b in bullets_t], style, append=False, force_name=not template_used)
+                        changed.append("bullets")
+                    if notes_t:
+                        _apply_notes(slide, str(notes_t), append=False)
+                        changed.append("notes")
+                    res["status"] = "completed"
+                    res["detail"] = "rewrote_" + ",".join(changed)
+                    if op.get("evidence"):
+                        res["evidence"] = op.get("evidence")
+            elif name == "set_claim":
                 text = op.get("text") or op.get("claim") or op.get("value") or ""
                 if not text:
                     res["detail"] = "empty_claim_text"
@@ -1683,6 +1838,7 @@ def build_edit(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[st
         "template_used": True,
         "template_integrity": template_diff,
         "template_master_unchanged": bool(template_diff.get("unchanged")),
+        "theme": style_summary(style),
         "slide_count": len(prs.slides),
         "ops": op_results,
         "before_snapshot": before_snapshot,

@@ -5,6 +5,8 @@ description: Generate or edit evidence-traceable academic presentations from rea
 
 # Academic PPT Authoring
 
+Version 0.6.0.
+
 ## What this Skill is for
 
 Use this Skill for university-lab, seminar, conference, thesis, or grant-related slide work when every slide must stay grounded in the supplied materials and remain editable in PowerPoint/WPS.
@@ -13,7 +15,7 @@ Typical triggers:
 
 - Turn a paper/PDF/Markdown/CSV packet into an academic deck.
 - Build a deck that inherits a provided `.pptx` template's master, layouts and theme.
-- Edit a starting deck: title, claim, text, bullets, notes, images, compress/delete bullets, delete/move/duplicate/insert slides, multi-slide ranges and global replacement.
+- Edit a starting deck: title, claim, text, bullets, notes, images, compress/delete bullets, delete/move/duplicate/insert/reorder slides, explicit translate/audience rewrites, multi-slide ranges and global replacement.
 - Produce per-slide evidence locators, numeric audit, speaker notes, a slide diff, version history and `result.json`.
 - Bind a real source table to a native editable PowerPoint table or chart; chart values are audited against that table.
 - Reuse extraction when the input fingerprint is unchanged, then rebuild cheaply after editing only the workorder.
@@ -37,7 +39,7 @@ Boundary details and baseline comparison live in `references/innovation-boundari
 2. Never invent a quote, number, figure, citation or benchmark score. `evidence.quote` is always a verbatim source sentence; the on-slide `claim`/bullets may be shortened, paraphrased, translated or audience-adapted only if numbers, units, named entities, direction and negation stay faithful to that quote. Figure files come from real embedded/input images, DOCX media, or clearly labelled real PDF page crops (PyMuPDF or Poppler fallback). Native charts are built only from numeric columns of a real extracted source table; each chart value is audited back to that table.
 3. Preserve the template master/layouts/theme in generate mode, and preserve the starting deck structure in edit mode except for requested edits.
 4. Output an editable `.pptx`. Do not ship slide screenshots as the editable source.
-5. If no Office renderer is available, never claim a real PDF render. Report `render_status=proxy_only` or `render_unavailable` and label proxy images.
+5. If no Office renderer is available, never claim a real PDF render. Report `render_status=proxy_only` or `render_unavailable`; proxy images and the watermarked proxy PDF (`preview_kind=layout_proxy_pdf`) are explicitly labelled and the run stays `partial`.
 6. Every organizer-requested `output_contract` key must be present in `result.json`; unknown or unobtainable values are `null` with a reason, not silently omitted.
 7. Report partial success honestly. `status` is `complete`, `partial`, `failed` or `running`; `outcome` is `success` only when complete.
 8. The submission package itself contains text files only. Runtime PPTX/PDF/PNG artifacts belong in `/app/output`, never in the Skill package.
@@ -141,17 +143,19 @@ The deterministic baseline uses no model calls, so it stays within a strict requ
 4. Build editable PPTX with `python-pptx` (primary) or standard-library OOXML fallback (only if `python-pptx` is unavailable; the fallback keeps tables and downgrades a chart to a labelled native data table). Native charts, tables and images are editable PowerPoint objects.
 5. Verify evidence quotes against actual chunks; verify claim numeric/direction/negation fidelity (including explicit edit-mode `edited_claims`); audit numbers per slide, table cells and chart values; check actual PPTX text/notes against the plan; run structural checks.
 6. Write a provisional `result.json` immediately after the deck exists, then render/export, diff, versions, review report and final checks.
-7. Write final `result.json`, `content_map.json`, `checks.json`, `deck_diff.json`, `deck_consistency.json`, `review_report.*`, `changes.md`, `version_history.json`, `speaker_notes.*`, `plan.json`, `source_index.json` and `run_log.md` under `/app/output`.
+7. Write final `result.json`, `content_map.json`, `checks.json`, `page_gold_standard.json`/`.md`, `artifact_manifest.json`, `deck_diff.json`, `deck_consistency.json`, `review_report.*`, `changes.md`, `version_history.json`, `speaker_notes.*`, `plan.json`, `source_index.json` and `run_log.md` under `/app/output`. The page gold standard is derived from the actual run, not prewritten.
 
 ## Output artifacts (in `/app/output`)
 
 | File | Purpose |
 |---|---|
 | `presentation.pptx` | editable source deck (template-aware or edited starting deck) |
-| `presentation.pdf` / `preview-XX.png` | real Office/PDF render when a renderer exists |
-| `layout_proxy_XX.png` / previews | clearly labelled Pillow layout proxies when no renderer exists |
+| `presentation.pdf` / `preview-XX.png` | real Office/PDF render when a renderer exists; real PDFs also get optional `pdfinfo`/`pdffonts`/`pdftotext` checks |
+| `layout_proxy_XX.png` / `layout_proxy_pdf` | clearly labelled Pillow proxies and watermarked proxy PDF when no renderer exists; never claimed as an Office render |
 | `content_map.json` | per-slide claim, evidence quote, source locator, verification flags |
-| `checks.json` | evidence, claim fidelity, numeric/table audit, deck consistency, contract validation, structural, render and template integrity |
+| `page_gold_standard.json` / `.md` | runtime page-level gold standard: expected claim/bullets/numbers/visual/notes, evidence anchors, preview link, pass/warn/fail flags |
+| `artifact_manifest.json` | SHA-256, bytes and role of real output files plus `path_self_check` |
+| `checks.json` | evidence, claim fidelity, numeric/table/chart audit, deck consistency, contract validation, structural, render, template/theme/slots and page-gold summary |
 | `deck_consistency.json` | planned title/claim/bullets/notes vs actual built deck text |
 | `review_report.json` / `review_report.md` | advisory quality flags and next actions (not an official score) |
 | `result.json` | contract-facing result, status, paths, exceptions, limitations, version/diff/notes/ops |

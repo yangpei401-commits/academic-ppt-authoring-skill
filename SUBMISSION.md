@@ -41,7 +41,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
   --input /input --output /app/output --work /app/work
 ```
 
-提交包只含文本文件（`.md/.py/.json/.txt`），当前 42 个文件、约 767 KB，不含 PPTX/PDF/DOCX 二进制、凭据、API key 或符号链接；文件数与体积均低于限制。
+提交包只含文本文件（`.md/.py/.json/.txt`），当前 43 个文件、约 843 KB，不含 PPTX/PDF/DOCX 二进制、凭据、API key 或符号链接；文件数与体积均低于限制。
 
 ### 核心设计
 
@@ -60,7 +60,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
    - 修复无模板 bare deck 下标题文本框被误当作正文覆盖的问题，中英文 bare deck 均保留真实标题。
 
 3. **部件级与语义编辑**
-   - 支持 `set_title`、`set_subtitle`、`set_claim`、`replace_text`、`set_bullets`、`append_bullets`、`delete_bullet`、`compress_slide`、`set_notes`、`add_notes`、`delete_slide`、`move_slide`、`duplicate_slide`、`replace_image`、`insert_slide`。
+   - 支持 `set_title`、`set_subtitle`、`set_claim`、`replace_text`、`set_bullets`、`append_bullets`、`delete_bullet`、`compress_slide`、`set_notes`、`add_notes`、`delete_slide`、`move_slide`、`duplicate_slide`、`replace_image`、`insert_slide`，以及显式 `reorder_slides`、`translate_slide`、`adapt_audience`；自然语言翻译/换受众若无作者提供的新文本，明确记入 `ops_unparsed` 为 `requires_authored_rewrite`，不猜测生成。
    - 内容操作支持 slide 列表/范围；`replace_text` 支持全篇 `scope=all`。
    - `edited_claims`：编辑 workorder 可给出某页的新 claim/bullets/notes 与逐字 evidence，自动转换为 `set_bullets`/`set_claim`/`set_title`/`set_notes`，并在最终 PPTX 上重新做证据、数字、方向、否定与一致性校验。
    - `compress_slide` 只删除多余要点/截断主张并记录 removed/truncated，不编造新内容。
@@ -69,7 +69,7 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 
 4. **证据、主张与数字核验**（`scripts/verify_export.py`）
    - 证据引文与真实 chunk 做规范化比对；支持省略号分段与字母数字归一化；定位修正会记录。
-   - 双层内容契约：`evidence.quote` 必须逐字匹配；页面 `claim` 允许 Agent 压缩/换受众/翻译，但校验数字、增减方向与否定关系，`claim_low_lexical_overlap` 仅作 warning。
+   - 双层内容契约：`evidence.quote` 必须逐字匹配；页面 `claim` 允许 Agent 压缩/换受众/翻译，但校验数字、增减方向、否定关系、单位变化、关联到因果的强化与情态强度；`claim_low_lexical_overlap` 仅作 warning。
    - 数字审计采用“逐页证据白名单”：只允许该页证据引文/定位、图表定位、任务元数据和文档标题候选中的数字；其他页面的数字不算合法来源。移除了早期 1–40 的统一放行，只显式允许当前页 id/生成标签与总页数元数据。
    - 表格单元格逐个对照真实来源表格，图表每个值逐个对照其绑定的来源表格；捏造数值为 error；实际 PPTX 文本与 workorder 的一致性由 `deck_consistency.json` 检查。
    - 结构检查覆盖页数、标题、讲稿、占位文本、文本溢出估计、文本形状重叠、过小字号、图片比例、模板完整性；figure locator 与页面 caption/label 做 weak 校验。
@@ -79,16 +79,19 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
    - OCR 与渲染设置总时间预算（`PPT_OCR_BUDGET_SEC`、`PPT_RENDER_BUDGET_SEC`），避免最坏情况越过 900 秒执行预算；预算耗尽显式记录。
    - 支持 PDF 真实页面裁图：PyMuPDF 优先；无 PyMuPDF 时用 Poppler `pdftotext -bbox-layout` + `pdftoppm` + Pillow 裁出带 caption 的真实页图；保证非 ASCII 工作路径可用。
    - DOCX 提取 `word/media` 真实图片并按邻近 caption 绑定定位；DOCX XML 回退也解析真实表格；XLSX 在无 openpyxl 时走 OOXML XML 回退（共享字符串、inline string、多数 sheet、合并表头填充）；PDF 表格使用可选 pdfplumber 或保守的 `pdftotext -layout` 回退。
-   - 无渲染器时不伪造 PDF，写明确标注的 Pillow 布局代理图，`render_status=proxy_only`，并保持 `status=partial`。
+   - 无渲染器时不伪造 Office 渲染，写明确标注的 Pillow 布局代理图与带水印的代理 PDF（`preview_kind=layout_proxy_pdf`、`layout_proxy_pdf_not_office_render`），`render_status=proxy_only`，并保持 `status=partial`；真实 PDF 会做 `pdfinfo`/`pdffonts`/`pdftotext` 的页数、字体嵌入与可提取文本检查，并记录 `renderer_attempts`。
    - 记录渲染器 manifest 的缺字体告警与空白预览页；图像型 renderer 汇编 PDF 时明确标注 `pdf_assembled_from_real_office_rendered_images`。
+   - 模板不可读/损坏时不再让整次运行失败：回退到干净的 16:9 deck，在 `template_fallback` 与 `warnings` 中记录原因；模板槽位清单、主题字体/颜色/字号写入 `build_report.json`、`checks.json` 和 `result.json.template`。
    - 缺少 `python-pptx` 时启用纯标准库 OOXML 降级，仍产出合法可编辑 PPTX、备注、图片与**原生表格**，并标记 `engine=fallback_ooxml`；若计划含原生图表，降级为带明确提示的原生数据表 `chart_downgraded_to_table_in_fallback`。
 
 6. **契约镜像、自检与诚实状态**（`scripts/result_io.py`、`scripts/review_report.py`）
    - 动态识别 `output_contract` 的 list/dict/schema/字符串形式，把每个键映射到结果或明确置 `null` 并写 `null_reasons`；扩充 deck/output_pptx/page_evidence/edit_log/quality_report/limitations 等别名。
-   - `contract_validation` 对嵌套 schema 的 `type`/`required`/`enum` 做基础校验；类型不符、必填嵌套键缺失或枚举不符会写入 checks/exceptions 并将 complete 降为 partial。
+   - `contract_validation` 对嵌套 schema 的 `type`/`required`/`enum`、`oneOf`/`anyOf`/`allOf`、`pattern`、长度/数值/数组边界、`const` 与 `additionalProperties:false` 做校验；类型不符、必填嵌套键缺失或枚举不符会写入 checks/exceptions 并将 complete 降为 partial。
    - 记录 `contract_fields` 的映射方式与类型；状态使用 `complete/partial/failed/running`，`outcome=success` 仅在 `complete` 时成立。
-   - 顶层显式暴露 `version_history`、`deck_diff`、`speaker_notes`、`ops`、`ops_unparsed`、`limitations`、`deck_consistency`、`claim_fidelity`、`contract_validation` 与 `review_report`。
-   - `review_report.py` 生成 advisory 质量报告；每个 flag 附具体 `fix`，`next_actions` 按 error/warning/info 排序，不冒充官方评分。
+   - 顶层显式暴露 `version_history`、`deck_diff`、`speaker_notes`、`ops`、`ops_unparsed`、`limitations`、`deck_consistency`、`claim_fidelity`、`contract_validation`、`review_report`，以及 `page_gold_standard`、`artifact_manifest`、`stage_timings`、`tool_versions`、`cache`、`renderer_attempts` 与 `warnings_summary`。
+   - 每次运行从实际 workorder、证据映射、核验结果、渲染结果和最终 deck 快照生成 `page_gold_standard.json`/`.md`：逐页记录期望主张、要点、数字、视觉绑定、讲稿、证据定位、预览路径与 pass/warn/fail 标记；这是复核辅助，不是预写答案或官方分数。
+   - `artifact_manifest.json` 为所有真实输出文件记录 SHA-256、字节数、角色，并用 `path_self_check` 检查引用路径是否实际存在。
+   - `review_report.py` 生成 advisory 质量报告；每个 flag 附具体 `fix`，`next_actions` 按 error/warning/info 排序，不冒充官方评分；新增通用/过长标题、要点过多、缺讲稿、表格过密和图表缺坐标轴检查。
    - 无模板主引擎 bare deck 增加克制的主题色竖条/标题线；fallback 同样保留标题、正文、页码与原生表格。
    - 媒体路径白名单：authored figure/edited image 必须位于 input/work/source/template 根内；可信外部路径需显式 `PPT_ALLOW_EXTERNAL_FIGURES=1`。
 
@@ -98,10 +101,12 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
    - Agent 可写更有叙事的 `slide-workorder.json`：压缩、换受众、翻译，但必须保留逐字 evidence quote；`validate_workorder.py` 在构建前检查证据、数字/方向/否定、表格、`edited_claims` 与 figure 路径。
    - 这使 Skill 同时具备确定性基线与模型编排能力，而不是把“改写”交给不可核验的自由生成。
 8. **随包自测与可复算的增益记录**
-   - `scripts/self_test.py` 覆盖编辑指令解析、标题/讲稿、claim 数字/方向、逐页数字、表格单元格、原生图表绑定与值审计、`edited_claims`、packet 上限和契约 schema；`--full` 额外运行合成 smoke。
-   - 抽取缓存按输入内容指纹复用 `source_index.json`/`figure_index.json`；只改 workorder 时不必重跑 PDF/DOCX 提取，`--no-reuse-extraction` 可强制重跑。
-   - `scripts/benchmark_ab.py` 只读取基线与 Skill 两边的结果文件，输出机读指标差值与 caveat，不计算或伪造质量分。
+   - `scripts/self_test.py` 覆盖编辑指令解析（含 insert/replace-image/requires-authored）、标题/讲稿、claim 数字/方向/单位/情态、逐页数字、表格单元格、原生图表绑定与值审计、`edited_claims`、packet 上限、扩展契约 schema、运行时 page gold、代理 PDF 与 fake Office renderer 路径；`--full` 额外运行合成 smoke。
+   - 抽取缓存按“输入内容 + 提取器版本/选项”指纹复用 `source_index.json`/`figure_index.json`；记录 `cache.hit/reused/reason/key`，只改 workorder 时不必重跑 PDF/DOCX 提取，`--no-reuse-extraction` 可强制重跑。
+   - 记录 `stage_timings`、`tool_versions`、`renderer_attempts` 与 `warnings_summary`；来源文本做 prompt-injection 样式扫描（`security_scan`），可疑文本只告警不改写证据，图片/编辑路径继续受 allowlist 限制。
+   - `scripts/benchmark_ab.py` 只读取基线与 Skill 两边的结果文件，输出机读指标差值与 caveat（含 page-gold、artifact、cache、render 与 edit-diff 字段），不计算或伪造质量分。
    - `references/page-skeletons.md` 给出经验页序/页型检查表；分页不再静默压到 3–20 页，精确页数同时在生成与编辑模式检查。
+   - 保守绑定一个真实源表/图表到内容页；图表支持柱/条/线/饼、坐标轴标题/单位/数据标签；PDF 表格剔除以 Table/Note/Source 开头的装饰行；图片 alt text 取自已绑定图注。
    - `smoke_test.py` 的合成图放入 input 根，验证媒体路径白名单与真实图插入。
    - `references/gain-measurement.md` 定义“四同”A/B 对照、逐页机读指标（证据逐字率、数字/claim 错误数、母版未动、结构告警、讲稿覆盖、墙钟耗时）和本地回归入口；明确区分本地合成自测与平台官方增益，不预填未经实测的分数。
    - `references/innovation-boundaries.md` 给出与“基础 Agent / 通用 python-pptx 包装”的差异表与能力边界（不重绘数据图、不 OCR 造数、缺渲染器不伪造 PDF）。
@@ -147,7 +152,12 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 | `edited_claims` 编辑语义校验 | 正确改写：claim fidelity 1/1、证据 1/1、deck_edited passed；把 18.5% 改为 19.5%：claim/numeric error、status partial；claim+bullets 保持正确 |
 | fallback 原生表格 | 强制 fallback 生成 4×4 原生 OOXML table，可被 python-pptx 打开；表格 16 单元格审计 0 问题 |
 | 契约 schema 校验 | 嵌套 `type`/`required` 正确值通过；错误 content_map 类型产生 `contract_type_mismatch` 并失败 |
-| 随包 `self_test.py` | 7 项 fast checks 全部通过；`--full` 额外运行 smoke 通过 |
+| 随包 `self_test.py` | 12 项 fast checks 全部通过（含 page gold、扩展契约、claim 单位/情态、代理 PDF 与 fake Office renderer）；`--full` 额外运行 smoke 通过 |
+| 运行时 page gold | 每次 smoke 输出生成 `page_gold_standard.json`/`.md` 且与 workorder/证据/预览对应；`result.json` 和契约别名可读取 `page_gold_standard` |
+| 代理 PDF 与假渲染器 | 无渲染器时输出带 `LAYOUT PROXY` 水印的 `presentation.pdf` 且 `preview_kind=layout_proxy_pdf`；fake Office renderer 的 1 页 PNG 被识别为 `rendered` 并汇编 PDF |
+| 模板回退 | 损坏模板触发 `template_unusable_fallback_bare`，仍产出干净 16:9 deck 并记录 `template_fallback` |
+| 新契约校验 | `oneOf`/`pattern`/`minItems`/`additionalProperties:false` 均产生预期错误或通过；旧嵌套校验回归通过 |
+| 图表增强 | 真实源表可绑定为原生表或 pie/轴标题/单位/数据标签图表；PDF 表格装饰行清洗；图表值与表格值逐项审计 |
 | `office-render` 图像输出分支（本地模拟） | 6 页 PNG 被识别为真实页面渲染；Pillow 汇编 6 页 PDF；`render_status=rendered`；警告记录 PDF 为页面图汇编 |
 
 补充：`review_report.py` 在最终 smoke 输出上生成 advisory 报告（无 error flag，仅 proxy 渲染 warning），每个 flag 均带 `fix`；空白预览页与 renderer manifest 缺字体检查已接入，但本地无真实 Office manifest 可验证。
@@ -164,13 +174,13 @@ python /skills/weekly-skill/scripts/run_pipeline.py \
 
 ### 诚实限制
 
-- **官方测评不冒充本地结果**：平台已有历史尝试（0.4.0 attempt 166095 为 71.3333/100）；本 0.5.0 提交包不预填新的官方得分，也不把本地合成验证写成平台 A/B 增益。`references/gain-measurement.md` 记录了可复算的对照口径，正式增益仍以平台真实运行为准。
+- **官方测评不冒充本地结果**：平台历史已评分尝试中，0.4.0 attempt 166095 为 71.3333/100，0.5.0 attempt 174503 为 76/100，0.6.0 attempt 174758 为 72.3333/100。当前 0.6.0 包是随后做保守回退与解析修复的维护版，不预填新的官方得分，也不把本地合成验证写成平台 A/B 增益。`references/gain-measurement.md` 记录了可复算的对照口径，正式增益仍以平台真实运行为准。
 - **官方数据集未取得**：任务元数据中有数据集引用，但本地 Wenyon 认证返回 401，未成功下载/检查该数据集；本提交不声称已经查看官方测试案例。
 - **本地无 Office 渲染器**：本机未安装 `soffice`/`libreoffice`/`office-renderer`，本地结果均为 `render_status=proxy_only`，因此保持 `partial`；一旦评测环境提供渲染器，代码会走真实 PDF/PNG 路径并重新判定状态。
 - **本地无真实 PyMuPDF**：PDF 页面裁图分支用 fake-PyMuPDF 夹具验证（caption 绑定、PNG 写出、locator），同时实现了不依赖 PyMuPDF 的 Poppler 回退并在本机用带 caption 的合成 PDF 实测通过（`pdftoppm_page_crop`）；真实矢量 PDF 的裁图效果仍建议在装有 PyMuPDF 的环境复核；嵌入位图与 `pdftotext` 路径已本地验证。
 - **XLSX 公式/图表未覆盖**：无 openpyxl 时只读取缓存值/共享字符串/内联字符串与合并单元格；公式无缓存值、legacy `.xls`、图表和复杂样式需人工核验。
 - **advisory 报告不冒充分数**：`review_report.json` 只是启发式自检；本地没有与基础 Agent 的正式 A/B 对比，使用增益以平台实际测评为准。
-- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。已同步 0.5.0 提交包（42 个文件，仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接）；公开仓库默认分支 `main` 已更新到 0.5.0。
+- **公开 GitHub 链接**：[https://github.com/yangpei401-commits/academic-ppt-authoring-skill](https://github.com/yangpei401-commits/academic-ppt-authoring-skill)。本地 `submission/` 已准备并同步 0.6.0 提交包（43 个文件，仓库根目录即提交包根目录，`GITHUB_URL.txt` 第一行写入该链接）；公开仓库默认分支 `main` 已更新到 0.6.0。
 - **未提交二进制**：提交包只含文本；运行产物 PPTX/PDF/PNG 只出现在 `/app/output`。
 
 ### 复现入口

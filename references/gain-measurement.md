@@ -44,10 +44,10 @@
 |---|---|---|
 | 模板生成 smoke | `python scripts/smoke_test.py --root <tmp>` | 页数匹配、证据全部通过、数字审计 0、母版未变 |
 | 编辑 smoke | `smoke_test.py --root <tmp>` | 操作完成、diff 可读、回滚哈希一致 |
-| 随包快速回归 | `python scripts/self_test.py` | 7 项检查通过 |
-| 报告与契约 | `python scripts/self_test.py --full` | 额外端到端 smoke 通过、`result.json` 含契约字段 |
+| 随包快速回归 | `python scripts/self_test.py` | 12 项检查通过（含 page gold、扩展契约、代理 PDF 与 fake Office renderer） |
+| 报告与契约 | `python scripts/self_test.py --full` | 额外端到端 smoke 通过、`result.json` 含契约字段、运行时 page gold 与 artifact manifest |
 | A/B 机读对比 | `python scripts/benchmark_ab.py --baseline-dir <A> --skill-dir <B> --output ab_report.json` | 只在两边都有 `result.json` 时比较；不生成质量分 |
 
-`benchmark_ab.py` 只读取两边的 `result.json`、`checks.json`、`review_report.json` 与 `content_map.json`，逐项报告差值并保留“未跑基线时 0 值不可解释”的 caveat；它不代替同预算模型运行。逐页质量检查另见 `examples/page_gold_standard.md`，人工评分与机读指标分开保存。
+`benchmark_ab.py` 只读取两边的 `result.json`、`checks.json`、`review_report.json`、`content_map.json`、`page_gold_standard.json` 与 `artifact_manifest.json`，逐项报告差值（含 page-gold、artifact、cache、render、edit-diff 字段）并保留“未跑基线时 0 值不可解释”的 caveat；它不代替同预算模型运行。逐页运行时检查见每轮生成的 `page_gold_standard.json`/`.md`，示意性清单见 `examples/page_gold_standard.md`；人工评分与机读指标分开保存。
 
 官方 A/B 结果仅在平台真实运行后产生；不要把本文件的本地合成测试写成平台增益。记录时至少保存：输入哈希、模板哈希、Skill 版本、命令、墙钟耗时、`result.json` 路径、`content_map.json` 路径、人工评审备注。

@@ -52,6 +52,8 @@ def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict
                 schema_issues.append({"type": "figure_path_outside_allowed_roots", "slide": i, "path": p, "severity": "error"})
         chart = s.get("chart")
         if isinstance(chart, dict):
+            if str(chart.get("kind") or "column").lower() not in {"column", "bar", "line", "pie"}:
+                schema_issues.append({"type": "chart_kind_unsupported", "slide": i, "kind": chart.get("kind"), "severity": "warning"})
             if not isinstance(chart.get("categories"), list) or not chart.get("categories"):
                 schema_issues.append({"type": "chart_categories_missing", "slide": i, "severity": "error"})
             if not isinstance(chart.get("series"), list) or not chart.get("series"):

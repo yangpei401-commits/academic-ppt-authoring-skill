@@ -44,16 +44,37 @@ def build_review_report(
         flags.append({"type": "missing_background_role", "severity": "warning", "message": "Deck has no background/gap slide role."})
     for i, s in enumerate(slides, start=1):
         claim = str(s.get("claim") or "")
+        title = str(s.get("title") or "")
         if s.get("role") in content_roles:
             if len(claim) > 300:
                 flags.append({"type": "claim_too_long", "slide": i, "severity": "warning", "message": f"Claim is {len(claim)} chars; condense while keeping evidence quote verbatim."})
             elif len(claim) > 230:
                 flags.append({"type": "claim_long", "slide": i, "severity": "info", "message": f"Claim is {len(claim)} chars; consider a shorter slide expression."})
+            if len(title) > 95:
+                flags.append({"type": "title_too_long", "slide": i, "severity": "warning", "message": f"Title is {len(title)} chars; shorten to a noun phrase."})
+            if re.match(r"^(?:key finding|evidence detail|result|evidence|theme)\s*\d*$", title, re.I):
+                flags.append({"type": "title_generic", "slide": i, "severity": "info", "message": f"Title is generic: {title}"})
+            if len(s.get("bullets") or []) > 3:
+                flags.append({"type": "too_many_bullets", "slide": i, "severity": "warning", "message": f"{len(s.get('bullets') or [])} bullets; keep at most 3."})
+            if not str(s.get("notes") or "").strip():
+                flags.append({"type": "content_slide_no_notes", "slide": i, "severity": "warning", "message": "Content slide has no speaker notes."})
             ev = s.get("evidence") or []
             if not ev:
                 flags.append({"type": "content_slide_no_evidence", "slide": i, "severity": "warning", "message": "Content slide has no evidence quote."})
             if not (s.get("bullets") or []) and not s.get("figure") and not s.get("table") and not s.get("chart"):
                 flags.append({"type": "sparse_content_slide", "slide": i, "severity": "info", "message": "Slide has only a claim (no bullets/figure/table/chart)."})
+            table = s.get("table")
+            if isinstance(table, dict):
+                rows = table.get("rows") or []
+                ncols = max((len(r) for r in rows if isinstance(r, list)), default=0)
+                if ncols > 6 or len(rows) > 12:
+                    flags.append({"type": "table_dense", "slide": i, "severity": "info", "message": f"Table has {len(rows)} rows x {ncols} columns; review readability."})
+            chart = s.get("chart")
+            if isinstance(chart, dict):
+                if not chart.get("x_axis") or not chart.get("y_axis"):
+                    flags.append({"type": "chart_axis_missing", "slide": i, "severity": "info", "message": "Chart has no explicit axis title/unit."})
+                if len(chart.get("series") or []) > 3:
+                    flags.append({"type": "chart_many_series", "slide": i, "severity": "info", "message": "More than 3 chart series may be hard to read."})
     for i, sl in enumerate(actual_slides, start=1):
         chars = int(sl.get("char_count") or len(str(sl.get("text") or "")))
         if chars > 1700:
@@ -96,6 +117,20 @@ def build_review_report(
         slide = f.get("slide")
         if t in {"claim_too_long", "claim_long"}:
             return f"Condense slide {slide} claim to <=230 chars (aim <=180) while keeping evidence.quote verbatim; move detail to bullets or notes."
+        if t == "title_too_long":
+            return f"Shorten slide {slide} title to a concise noun phrase (<=90 chars) while keeping the claim."
+        if t == "title_generic":
+            return f"Replace slide {slide} generic title with the main noun phrase from its claim."
+        if t == "too_many_bullets":
+            return f"Keep at most 3 support bullets on slide {slide}; move the rest to notes."
+        if t == "content_slide_no_notes":
+            return f"Add a short presenter note to slide {slide}: transition, explanation, or likely question."
+        if t == "table_dense":
+            return f"Reduce slide {slide} table to <=6 columns and <=12 rows, or move the full table to an appendix."
+        if t == "chart_axis_missing":
+            return f"Add x/y axis title and unit to slide {slide} chart, or state them in the caption."
+        if t == "chart_many_series":
+            return f"Limit slide {slide} chart to <=3 series or split into two charts."
         if t == "content_slide_no_evidence":
             return f"Add one verbatim evidence quote from source_index.json to slide {slide}; do not paraphrase the quote."
         if t == "sparse_content_slide":

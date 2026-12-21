@@ -54,7 +54,7 @@ python scripts/run_pipeline.py \
 python scripts/review_report.py --output /app/output
 ```
 
-Inspect `review_report.md`, `checks.json` and `content_map.json`. If the report flags long/dense claims or unused figures/tables, revise the workorder and rerun. Never silently relax verification to clear a flag. Use `examples/page_gold_standard.md` as a per-page checklist (an illustrative checklist, not an official gold standard).
+Inspect `review_report.md`, `checks.json`, `page_gold_standard.md` and `content_map.json`. The runtime page gold sheet is generated from this run's workorder, evidence, checks and deck snapshot; if the report flags long/dense claims or unused figures/tables, revise the workorder and rerun. Never silently relax verification to clear a flag. Use `examples/page_gold_standard.md` as an illustrative checklist, distinct from the runtime `page_gold_standard.json`/`.md` (neither is an official score).
 
 ## Targeted semantic edits
 

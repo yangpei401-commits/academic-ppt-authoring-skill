@@ -273,6 +273,13 @@ _NEG_RE = re.compile(
     r"(不|未|无|没有|并非|尚未|无法|不能|未能|并不)",
     re.I,
 )
+_UNIT_RE = re.compile(
+    r"(?<=\d)\s*(%|mg|kg|µg|ug|ml|mL|L|mm|cm|km|ms|min|h|hr|hours?|days?|weeks?|months?|years?|fold|mmHg|°C|°F)(?![A-Za-z])",
+    re.I,
+)
+_CAUSAL_RE = re.compile(r"\b(?:cause[sd]?|causes?|leads?\s+to|led\s+to|results?\s+in|resulted\s+in|drives?|due\s+to|because\s+of|prove[sd]?|demonstrate[sd]?)\b|(导致|引起|造成|证明|证实|因为)", re.I)
+_ASSOC_RE = re.compile(r"\b(?:associat(?:ed|ion)|correlat(?:ed|ion)|related|linked|relationship|predict(?:s|ed)?|suggest(?:s|ed)?)\b|(相关|关联|伴随|提示)", re.I)
+_STRONG_RE = re.compile(r"\b(?:prove[sd]?|demonstrate[sd]?|establish(?:es|ed)?|definitive|clearly|causal)\b|(证明|证实|明确因果)", re.I)
 
 
 def _direction_flags(text: str) -> tuple[bool, bool]:
@@ -305,8 +312,8 @@ def verify_claim_grounding(workorder: dict[str, Any]) -> dict[str, Any]:
         claim_quote_text = " ".join(str(e.get("quote") or "") for e in claim_ev)
         loc_text = " ".join(str(e.get("locator") or "") for e in claim_ev)
         checked += 1
-        claim_nums = set(numeric_tokens(claim))
-        quote_nums = set(numeric_tokens(claim_quote_text + " " + loc_text))
+        claim_nums = _numeric_keys(claim)
+        quote_nums = _numeric_keys(claim_quote_text + " " + loc_text)
         missing = sorted(claim_nums - quote_nums)
         if missing:
             issues.append({
@@ -339,6 +346,32 @@ def verify_claim_grounding(workorder: dict[str, Any]) -> dict[str, Any]:
                 "slide": idx,
                 "severity": "warning",
                 "message": "claim drops a negation/limitation present in the evidence quote",
+            })
+        # Unit and relation/modal fidelity: catch claims that silently turn an
+        # association into a cause or change percentage to an absolute count.
+        c_units = {m.group(1).lower().replace("µ", "u") for m in _UNIT_RE.finditer(claim)}
+        q_units = {m.group(1).lower().replace("µ", "u") for m in _UNIT_RE.finditer(claim_quote_text)}
+        if c_units and q_units and not c_units.issubset(q_units):
+            issues.append({
+                "type": "claim_unit_not_in_evidence",
+                "slide": idx,
+                "units": sorted(c_units - q_units),
+                "severity": "warning",
+                "message": "claim uses a unit not present in its evidence quote",
+            })
+        if _CAUSAL_RE.search(claim) and not _CAUSAL_RE.search(claim_quote_text) and _ASSOC_RE.search(claim_quote_text):
+            issues.append({
+                "type": "claim_causal_strength_added",
+                "slide": idx,
+                "severity": "warning",
+                "message": "claim states causation while the evidence quote only reports association",
+            })
+        if _STRONG_RE.search(claim) and not _STRONG_RE.search(claim_quote_text):
+            issues.append({
+                "type": "claim_modality_stronger",
+                "slide": idx,
+                "severity": "warning",
+                "message": "claim uses stronger modality than the evidence quote (e.g. proves/demonstrates vs suggests)",
             })
         # Same-language lexical overlap is only a warning, useful for spotting
         # unrelated claims; translation is exempt from lexical overlap.
@@ -484,6 +517,17 @@ def _slide_allowed_numbers(slide: dict[str, Any], spec: dict[str, Any], source_i
     return allowed
 
 
+def _canonical_numeric(tok: str) -> str:
+    t = str(tok or "").replace("％", "%").replace("−", "-").replace(",", "").replace("，", "").strip()
+    if t.startswith("(") and t.endswith(")"):
+        t = "-" + t[1:-1]
+    return t.lstrip("~≈约")
+
+
+def _numeric_keys(text: str) -> set[str]:
+    return {_canonical_numeric(t) for t in numeric_tokens(text)}
+
+
 def _audit_tables(slide: dict[str, Any], idx: int, source_index: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
     table = slide.get("table")
     if not isinstance(table, dict) or not table.get("rows"):
@@ -531,8 +575,8 @@ def _audit_tables(slide: dict[str, Any], idx: int, source_index: dict[str, Any])
             elif not exact and any(ch.isdigit() for ch in str(cell)):
                 # Numbers in table cells must appear in a real source table cell,
                 # not merely as a substring of prose.
-                cell_nums = set(numeric_tokens(str(cell)))
-                source_num_cells = [c for c in source_cells if cell_nums.issubset(set(numeric_tokens(c)))]
+                cell_nums = _numeric_keys(str(cell))
+                source_num_cells = [c for c in source_cells if cell_nums.issubset(_numeric_keys(c))]
                 if cell_nums and not source_num_cells:
                     issues.append({
                         "type": "table_numeric_cell_not_in_source_table",
@@ -564,7 +608,7 @@ def _audit_charts(slide: dict[str, Any], idx: int, source_index: dict[str, Any])
                     source_cells.add(cell_s)
     source_numeric = set()
     for cell in source_cells:
-        source_numeric.update(numeric_tokens(cell))
+        source_numeric.update(_numeric_keys(cell))
     issues: list[dict[str, Any]] = []
     checked = 0
     for si, series in enumerate(chart.get("series") or [], start=1):
@@ -576,7 +620,7 @@ def _audit_charts(slide: dict[str, Any], idx: int, source_index: dict[str, Any])
             checked += 1
             raw = str(raw_values[vi - 1]) if vi - 1 < len(raw_values) else str(value)
             raw_norm = normalize_match(raw)
-            nums = set(numeric_tokens(raw))
+            nums = _numeric_keys(raw)
             found = raw_norm in source_cells or (bool(nums) and nums.issubset(source_numeric))
             if not found:
                 issues.append({
@@ -610,6 +654,7 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
             # identifiers), not scientific claims; the deck still exposes them.
             continue
         allowed = _slide_allowed_numbers(s, spec, source_index)
+        allowed_numeric_keys = {_canonical_numeric(t) for t in allowed}
         content_fields: list[tuple[str, str]] = [
             ("title", str(s.get("title") or "")),
             ("claim", str(s.get("claim") or "")),
@@ -619,7 +664,7 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
         for key, text in content_fields:
             for tok in numeric_tokens(text):
                 checked += 1
-                if tok not in allowed:
+                if tok not in allowed and _canonical_numeric(tok) not in allowed_numeric_keys:
                     issues.append({
                         "type": "numeric_token_not_in_source",
                         "slide": idx,
@@ -630,9 +675,10 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
                     })
         notes = str(s.get("notes") or "")
         notes_allowed = set(allowed)
+        notes_allowed_keys = {_canonical_numeric(t) for t in notes_allowed}
         for tok in numeric_tokens(notes):
             checked += 1
-            if tok not in notes_allowed:
+            if tok not in notes_allowed and _canonical_numeric(tok) not in notes_allowed_keys:
                 issues.append({
                     "type": "numeric_token_not_in_source_notes",
                     "slide": idx,
@@ -1196,9 +1242,9 @@ def _wrap_text(draw: Any, text: str, font: Any, max_width: int) -> list[str]:
     return lines
 
 
-def _proxy_previews(pptx_path: str | os.PathLike[str], out_dir: Path) -> tuple[list[str], str, list[str]]:
+def _proxy_previews(pptx_path: str | os.PathLike[str], out_dir: Path, preferred_pdf_name: str | None = None) -> tuple[list[str], str, list[str], str | None]:
     if not _has_module("PIL") or not _has_module("pptx"):
-        return [], "none", ["pillow_or_pptx_unavailable_for_proxy"]
+        return [], "none", ["pillow_or_pptx_unavailable_for_proxy"], None
     try:
         from PIL import Image, ImageDraw  # type: ignore
         from pptx import Presentation
@@ -1275,9 +1321,20 @@ def _proxy_previews(pptx_path: str | os.PathLike[str], out_dir: Path) -> tuple[l
             p2 = out_dir / f"preview-{idx:02d}.png"
             shutil.copyfile(p1, p2)
             files.append(str(p2))
-        return files, "pillow_layout_proxy", []
+        proxy_pdf: str | None = None
+        if files:
+            try:
+                from PIL import Image  # type: ignore
+                imgs = [Image.open(fp).convert("RGB") for fp in files]
+                proxy_pdf = str(out_dir / (preferred_pdf_name or "layout_proxy.pdf"))
+                imgs[0].save(proxy_pdf, "PDF", save_all=True, append_images=imgs[1:], resolution=96.0)
+                # The pages carry the explicit LAYOUT PROXY watermark; this is
+                # an honest preview export, not an Office render.
+            except Exception:
+                proxy_pdf = None
+        return files, ("layout_proxy_pdf" if proxy_pdf else "pillow_layout_proxy"), [], proxy_pdf
     except Exception as exc:
-        return [], "none", [f"proxy_render_failed:{exc}"]
+        return [], "none", [f"proxy_render_failed:{exc}"], None
 
 
 def _page_sort_key(path: Path) -> tuple[int, str]:
@@ -1342,6 +1399,66 @@ def _blank_preview_warnings(preview_files: list[str]) -> list[str]:
     return warnings
 
 
+def _pdf_quality_checks(pdf_path: Path, preview_files: list[str], slide_count: int) -> tuple[dict[str, Any], list[str]]:
+    """Post-render checks using Poppler tools when available."""
+    info: dict[str, Any] = {"pdfinfo": {}, "font_embedding": {}, "text_pages": None, "text_warnings": []}
+    warnings: list[str] = []
+    try:
+        pdfinfo = shutil.which("pdfinfo")
+        if pdfinfo:
+            code, out, err = _run([pdfinfo, str(pdf_path)], timeout=45)
+            if code == 0:
+                parsed: dict[str, Any] = {}
+                for line in out.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        parsed[k.strip().lower().replace(" ", "_")] = v.strip()
+                info["pdfinfo"] = parsed
+                pages_raw = parsed.get("pages")
+                if pages_raw and str(pages_raw).split()[0].isdigit() and int(str(pages_raw).split()[0]) != slide_count:
+                    warnings.append(f"pdfinfo_page_count_mismatch:{pages_raw}_vs_{slide_count}")
+    except Exception as exc:
+        warnings.append(f"pdfinfo_check_failed:{exc}")
+    try:
+        pdffonts = shutil.which("pdffonts")
+        if pdffonts:
+            code, out, err = _run([pdffonts, str(pdf_path)], timeout=45)
+            if code == 0:
+                rows = [ln for ln in out.splitlines() if ln.strip()]
+                # Header columns: name type encoding emb sub uni object ID
+                missing: list[str] = []
+                fonts: list[dict[str, Any]] = []
+                for ln in rows[2:]:
+                    parts = ln.split()
+                    if len(parts) >= 5:
+                        emb = parts[-5] if len(parts) >= 7 else parts[4]
+                        fonts.append({"name": parts[0], "embedded": emb not in {"no", "No", "N"}})
+                        if emb in {"no", "No", "N"}:
+                            missing.append(parts[0])
+                info["font_embedding"] = {"fonts": fonts[:30], "missing_embedded": missing[:20], "font_count": len(fonts)}
+                if missing:
+                    warnings.append("pdf_font_not_embedded:" + ",".join(missing[:8]))
+                if not fonts:
+                    warnings.append("pdf_font_table_empty_or_unparsed")
+    except Exception as exc:
+        warnings.append(f"pdffonts_check_failed:{exc}")
+    try:
+        pdftotext = shutil.which("pdftotext")
+        if pdftotext:
+            code, out, err = _run([pdftotext, "-layout", str(pdf_path), "-"], timeout=45)
+            if code == 0:
+                pages = [p for p in out.split("\f")]
+                nonempty = sum(1 for p in pages if p.strip())
+                info["text_pages"] = {"pages": len([p for p in pages if p.strip()]), "nonempty": nonempty, "chars": len(out)}
+                if len(pages) > 1 and nonempty < min(slide_count, len(pages) - 1):
+                    warnings.append(f"rendered_pdf_text_pages_missing:{nonempty}_vs_{slide_count}")
+                if out.strip() == "" and preview_files:
+                    warnings.append("rendered_pdf_has_no_extractable_text")
+    except Exception as exc:
+        warnings.append(f"pdftotext_check_failed:{exc}")
+    return info, warnings
+
+
 def _parse_render_manifest(out: str) -> dict[str, Any]:
     text = (out or "").strip()
     if not text:
@@ -1398,6 +1515,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
     manifest_summary: dict[str, Any] = {}
     existing_render_files = {p.resolve() for p in render_dir.rglob("*") if p.is_file()}
     rendered_images: list[Path] = []
+    attempt_log: list[dict[str, Any]] = []
 
     def _timeout(default: int = 240) -> int:
         remaining = render_budget - (time.time() - render_started)
@@ -1438,6 +1556,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             else:
                 code, out, err = _run(cmd, timeout=_timeout(240))
                 _record_manifest(out)
+            attempt_log.append({"renderer": used_renderer or renderer, "mode": "custom_cmd", "exit": code, "error": (err or "")[:160]})
             if code != 0:
                 errors.append(f"custom_renderer_failed:{err[:200]}")
             new_pdfs = _new_files((".pdf",), search_parent=True)
@@ -1478,6 +1597,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
                 break
             code, out, err = _run(cmd, timeout=_timeout(240))
             _record_manifest(out)
+            attempt_log.append({"renderer": Path(str(cmd[0])).name, "mode": "auto", "exit": code, "args": [str(x)[-80:] for x in cmd[1:4]], "error": (err or "")[:120]})
             if code != 0:
                 errors.append(f"renderer_exit_{code}:{err[:200]}")
                 continue
@@ -1512,6 +1632,7 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             "preview_kind": "office_render_images_pdf_assembled" if img_pdf else "office_render_images",
             "preview_method": "office_renderer_images",
             "renderer_manifest": manifest_summary,
+            "renderer_attempts": attempt_log,
             "errors": errors,
             "warnings": warnings,
         }
@@ -1523,6 +1644,8 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
         warnings.extend(_blank_preview_warnings(preview_files))
         if page_count is not None and page_count != slide_count:
             warnings.append(f"rendered_page_count_mismatch:{page_count}_vs_{slide_count}")
+        pdf_quality, q_warnings = _pdf_quality_checks(pdf_path, preview_files, slide_count)
+        warnings.extend(q_warnings)
         if preview_files:
             preview_kind = "office_pdf_render"
             status = "rendered" if (page_count in (None, slide_count) and len(preview_files) == slide_count) else "rendered_with_warnings"
@@ -1540,6 +1663,8 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
             "preview_kind": preview_kind,
             "preview_method": preview_method,
             "renderer_manifest": manifest_summary,
+            "renderer_attempts": attempt_log,
+            "pdf_quality": pdf_quality,
             "errors": errors,
             "warnings": warnings,
         }
@@ -1547,19 +1672,22 @@ def render_deck(pptx_path: str | os.PathLike[str], out_dir: str | os.PathLike[st
     # No real Office render: produce an honest layout-proxy preview.
     if not renderer:
         warnings.append("office_renderer_not_found")
-    preview_files, preview_kind, proxy_errors = _proxy_previews(pptx_path, out_dir)
+    preview_files, preview_kind, proxy_errors, proxy_pdf = _proxy_previews(pptx_path, out_dir, preferred_pdf_name)
     errors.extend(proxy_errors)
+    if proxy_pdf:
+        warnings.append("layout_proxy_pdf_not_office_render")
     return {
         "render_status": "proxy_only" if preview_files else "render_unavailable",
         "renderer": used_renderer,
         "renderer_source": renderer_source,
-        "pdf_path": None,
-        "pdf_page_count": None,
-        "page_count_method": None,
+        "pdf_path": proxy_pdf,
+        "pdf_page_count": len(preview_files) if proxy_pdf else None,
+        "page_count_method": "layout_proxy_pdf_pages" if proxy_pdf else None,
         "preview_files": preview_files,
         "preview_kind": preview_kind,
         "preview_method": "pillow_layout_proxy" if preview_files else "none",
         "renderer_manifest": manifest_summary,
+        "renderer_attempts": attempt_log,
         "errors": errors,
         "warnings": warnings,
     }
