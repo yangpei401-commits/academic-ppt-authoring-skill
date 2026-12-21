@@ -19,6 +19,36 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def source_fingerprint(spec: dict[str, Any]) -> str:
+    """Content fingerprint of source inputs (templates/decks excluded)."""
+    h = hashlib.sha256()
+    paths: list[Path] = []
+    for key in ("case_file", "task_file"):
+        if spec.get(key):
+            paths.append(Path(str(spec[key])))
+    for item in (spec.get("source_files") or []) + (spec.get("figure_files") or []):
+        p = item.get("path") if isinstance(item, dict) else item
+        if p:
+            paths.append(Path(str(p)))
+    seen: set[str] = set()
+    for p in sorted(paths, key=lambda x: str(x)):
+        try:
+            if not p.exists() or not p.is_file():
+                continue
+            key = str(p.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            h.update(p.name.encode("utf-8", "ignore"))
+            h.update(str(p.stat().st_size).encode("ascii"))
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+        except Exception:
+            h.update(str(p).encode("utf-8", "ignore"))
+    return h.hexdigest()
+
+
 def ensure_dir(path: str | os.PathLike[str]) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)

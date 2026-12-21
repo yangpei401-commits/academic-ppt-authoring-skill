@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+- Native editable charts: the deterministic planner binds a `chart` from numeric columns of a real extracted source table when the task asks for a chart/plot; `pptx_kit` emits native column/line charts; `chart` categories/series are schema-checked and every plotted value is audited against the source table (`chart_value_not_in_source_table`); stdlib fallback preserves bound data as a native table with `chart_downgraded_to_table_in_fallback`.
+- Table extraction: DOCX XML fallback now extracts real tables; PDF tables use optional `pdfplumber` or a conservative `pdftotext -layout` fallback; all table paths feed the same row-level audit.
+- Numeric audit is stricter: removed the blanket 1–40 allowlist; page labels and per-slide ids are tracked explicitly, and chart values are included in the audit summary.
+- Page-count handling: deterministic planner accepts 1–100 requested slides instead of silently clamping to 3–20; exact slide-count enforcement applies in edit mode too.
+- Extraction cache: `source_index.json`/`figure_index.json` are reused when the input content fingerprint matches; `--no-reuse-extraction` forces re-extraction.
+- Edit reliability: a mid-edit exception restores the starting deck and records an explicit failure; title/slot discovery now handles named placeholders and bare textbox titles, including snapshot/structural title detection.
+- Citations: literal DOI/arXiv/PMID identifiers found in source text are recorded per document and shown on the sources slide; no identifiers are invented.
+- Contract validation adds enum checks; page skeletons, a baseline-vs-Skill machine metric comparator (`benchmark_ab.py`), and expanded tests/documentation added.
+
 ## 0.4.0 — 2026-12-16
 
 - Reorganized `SKILL.md` around a quality-first authoring path (packet → agent-written workorder → validate → build) with a concrete page-writing recipe for titles, claims, support bullets and speaker notes; the deterministic one-command pipeline remains the fast fallback.

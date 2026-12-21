@@ -443,6 +443,7 @@ def _slide_from_candidates(
             "id": f"S{index}",
             "role": role,
             "title": label,
+            "label": label,
             "claim": "",
             "bullets": [],
             "evidence": [],
@@ -493,6 +494,7 @@ def _slide_from_candidates(
         "id": f"S{index}",
         "role": role,
         "title": slide_title,
+        "label": label,
         "section": main.get("section") or "",
         "claim": claim,
         "bullets": bullet_texts,
@@ -517,6 +519,82 @@ def _detect_doc_type(source_index: dict[str, Any], spec: dict[str, Any]) -> str:
     if theory_hits >= 2 and method_hits <= 1 and result_hits <= 1:
         return "theory"
     return "empirical"
+
+
+def _chart_number(cell: Any) -> float | None:
+    s = normalize_ws(str(cell or "")).replace(",", "").replace("，", "").replace("%", "").strip()
+    if not s:
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg, s = True, s[1:-1].strip()
+    if not re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", s):
+        return None
+    try:
+        v = float(s)
+        return -v if neg else v
+    except Exception:
+        return None
+
+
+def _chart_from_table(table: dict[str, Any], rows: list[list[str]], language: str, task_hint: str = "") -> dict[str, Any] | None:
+    """Build a native-chart spec only from a real source table with numeric columns."""
+    if len(rows) < 2 or len(rows[0]) < 2:
+        return None
+    header = [normalize_ws(str(c)) for c in rows[0]]
+    categories: list[str] = []
+    series: list[dict[str, Any]] = []
+    max_rows = min(len(rows) - 1, 12)
+    for ri in range(1, max_rows + 1):
+        categories.append(normalize_ws(str(rows[ri][0])) if rows[ri] else "")
+    for ci in range(1, min(len(header), 8)):
+        name = header[ci] or f"Series {ci}"
+        values: list[float] = []
+        raw_values: list[str] = []
+        good = 0
+        for ri in range(1, max_rows + 1):
+            raw = normalize_ws(str(rows[ri][ci])) if ci < len(rows[ri]) else ""
+            num = _chart_number(raw)
+            if num is not None:
+                good += 1
+                values.append(num)
+                raw_values.append(raw)
+            else:
+                values.append(0.0)
+                raw_values.append(raw)
+        if good < 2 or good != max_rows:
+            # Do not turn a missing/non-numeric cell into a fabricated zero.
+            continue
+        series.append({"name": name, "values": values, "values_raw": raw_values})
+        if len(series) >= 3:
+            break
+    if not series:
+        return None
+    if re.search(r"\b(?:line|trend)\b|折线|趋势", str(task_hint), re.I):
+        kind = "line"
+    elif re.search(r"\bbar\b|horizontal|条形图|横向", str(task_hint), re.I):
+        kind = "bar"
+    else:
+        kind = "column"
+    caption = normalize_ws(str(table.get("caption") or table.get("locator") or "Source data"))
+    chart_title = series[0]["name"] if len(series) == 1 else (header[1] if len(header) > 1 else "Source data")
+    return {
+        "chart_id": f"{table.get('id') or table.get('table_id') or 'table'}-chart",
+        "table_id": table.get("id") or table.get("table_id"),
+        "source_id": table.get("source_id"),
+        "locator": table.get("locator"),
+        "caption": caption,
+        "title": chart_title,
+        "kind": kind,
+        "categories": categories,
+        "series": series,
+        "truncated": len(rows) - 1 > max_rows,
+        "data_binding": {
+            "source_table_id": table.get("id") or table.get("table_id"),
+            "category_column": header[0] if header else "",
+            "value_columns": [s["name"] for s in series],
+        },
+    }
 
 
 def _role_sequence(n: int, doc_type: str = "empirical") -> list[str]:
@@ -582,13 +660,16 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
         }
 
     n = spec.get("slide_count") or 8
-    n = max(3, min(20, int(n)))
+    requested_n = int(n)
+    n = max(1, min(100, requested_n))
     language = spec.get("language", "en")
     labels = ROLE_LABELS.get(language, ROLE_LABELS["en"])
     candidates = _candidates(source_index, spec)
     figures = figure_index.get("figures", [])
     docs = source_index.get("documents", [])
     warnings: list[str] = []
+    if n != requested_n:
+        warnings.append(f"slide_count_limited:{requested_n}->{n}")
     if not candidates:
         warnings.append("no_scientific_sentences_extracted")
         # Fallback: build a skeleton title + source-status slides without invented claims.
@@ -691,7 +772,13 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             for d in docs:
                 method = d.get("extraction_method", "unknown")
                 pages = f", {d.get('pages')} pages" if d.get("pages") else ""
-                bullets.append(f"{d['name']} — extraction: {method}{pages}; chunks: {d.get('chunk_count', 0)}")
+                title_hint = normalize_ws(str(d.get("title_candidate") or ""))
+                prefix = (title_hint + " — ") if title_hint and title_hint.lower() != str(d.get("name", "")).lower() else ""
+                ids = d.get("identifiers") or []
+                id_text = ""
+                if ids:
+                    id_text = " | " + "; ".join(f"{x.get('type')}: {x.get('value')}" for x in ids[:3] if isinstance(x, dict))
+                bullets.append(f"{prefix}{d['name']} — locator base: {d.get('source_id', d['name'])}; extraction: {method}{pages}; chunks: {d.get('chunk_count', 0)}{id_text}")
             if not bullets:
                 bullets = ["No source documents were found."]
             slides.append({
@@ -760,30 +847,53 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
     # only 2-6 columns, at most 10 rows, and only when the materials are tabular or
     # the task explicitly mentions a table. Rows are copied from source_index, never invented.
     tables_bound = 0
+    charts_bound = 0
     task_text = spec.get("task_text") or ""
+    chart_hint = bool(re.search(r"\b(?:chart|plot|graph|visuali[sz]e|bar\s+chart|line\s+chart|column\s+chart)\b|柱状图|折线图|条形图|趋势图|图表", task_text, re.I))
     tabular_doc = any((d.get("kind") in {"table", "csv", "tsv", "xlsx", "xls"}) for d in docs)
-    if source_index.get("tables") and (tabular_doc or re.search(r"\btable\b|表格|表\s*\d", task_text, re.I)):
+    if source_index.get("tables") and (tabular_doc or re.search(r"\btable\b|表格|表\s*\d", task_text, re.I) or chart_hint):
         chosen_table = None
+        candidates_table = []
         for t in source_index.get("tables") or []:
             raw_rows = t.get("rows") or []
             rows = [[normalize_ws("" if c is None else str(c)) for c in r] for r in raw_rows if isinstance(r, list)]
             rows = [r for r in rows if any(r)]
             if len(rows) >= 2 and 2 <= len(rows[0]) <= 6:
-                chosen_table = (t, rows)
-                break
+                numeric_cols = 0
+                for ci in range(1, min(len(rows[0]), 6)):
+                    vals = [r[ci] for r in rows[1:min(len(rows), 11)] if ci < len(r)]
+                    if vals and all(_chart_number(v) is not None for v in vals):
+                        numeric_cols += 1
+                score = numeric_cols * 10 + min(len(rows), 10) * 0.1
+                if t.get("extraction") == "pdftotext_layout_heuristic":
+                    score -= 0.5
+                candidates_table.append((score, t, rows))
+        if candidates_table:
+            _, chosen_table_t, chosen_rows = max(candidates_table, key=lambda x: x[0])
+            chosen_table = (chosen_table_t, chosen_rows)
         if chosen_table:
             t, rows = chosen_table
+            chart_obj = _chart_from_table(t, rows, language, task_text) if chart_hint else None
             target = None
             for cand in reversed(slides):
-                if cand.get("role") in {"result", "evidence", "theme"} and not cand.get("figure") and not cand.get("table") and cand.get("claim"):
+                if cand.get("role") in {"result", "evidence", "theme"} and not cand.get("figure") and not cand.get("table") and not cand.get("chart") and cand.get("claim"):
                     target = cand
                     break
             if target is None:
                 for cand in reversed(slides):
-                    if cand.get("role") not in {"title", "sources"} and not cand.get("figure") and not cand.get("table") and cand.get("claim"):
+                    if cand.get("role") not in {"title", "sources"} and not cand.get("figure") and not cand.get("table") and not cand.get("chart") and cand.get("claim"):
                         target = cand
                         break
-            if target is not None:
+            if target is not None and chart_obj:
+                chart_obj["caption"] = normalize_ws(f"{t.get('source_id') or 'source'} — {t.get('locator') or 'table'}")
+                target["chart"] = chart_obj
+                target["layout_hint"] = "chart"
+                if language == "zh":
+                    target["notes"] = (target.get("notes") or "") + " 页面图表由真实来源表的数据列生成；请核对坐标、单位和来源定位，不补充表中没有的数值。"
+                else:
+                    target["notes"] = (target.get("notes") or "") + " This chart is generated from the real source table columns; verify axes, units and locator, and do not add values absent from the table."
+                charts_bound = 1
+            elif target is not None:
                 truncated = len(rows) > 10
                 rows_show = rows[:10]
                 if truncated:
@@ -819,6 +929,17 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
         if count > 1:
             s["title"] = f"{base} ({count})"
 
+    duration = spec.get("duration_minutes")
+    if duration and slides:
+        per_sec = max(10, int(round(float(duration) * 60 / max(1, len(slides)))))
+        for s in slides:
+            if s.get("role") in {"title", "sources"}:
+                continue
+            if language == "zh":
+                s["notes"] = (s.get("notes") or "") + f" 建议讲解时长约 {per_sec} 秒；先讲主张，再指向证据定位。"
+            else:
+                s["notes"] = (s.get("notes") or "") + f" Suggested pacing: about {per_sec} seconds; state the claim first, then point to the evidence locator."
+
     return {
         "schema_version": "slide-workorder/v1",
         "case_id": spec.get("case_id"),
@@ -838,6 +959,7 @@ def auto_plan(spec: dict[str, Any], source_index: dict[str, Any], figure_index: 
             "figures_considered": len(figures),
             "figures_bound": len([s for s in slides if s.get("figure")]),
             "tables_bound": tables_bound,
+            "charts_bound": charts_bound,
             "warnings": warnings,
             "rule": "Baseline claims and bullets are verbatim source sentences; authored workorders may paraphrase only when evidence quotes stay verbatim and numeric/direction/negation fidelity passes verification.",
         },

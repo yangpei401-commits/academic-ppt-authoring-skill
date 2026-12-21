@@ -97,7 +97,8 @@ submission/
 │   ├── rollback.py               # restore a version snapshot
 │   ├── check_env.py              # dependency report
 │   ├── self_test.py              # shipped self-contained regression checks
-│   └── smoke_test.py             # synthetic local end-to-end test
+│   ├── smoke_test.py             # synthetic local end-to-end test
+│   └── benchmark_ab.py           # baseline-vs-Skill machine metric comparator
 ├── references/
 │   ├── evidence-and-verification.md
 │   ├── template-and-edit-rules.md
@@ -105,6 +106,7 @@ submission/
 │   ├── authoring-playbook.md
 │   ├── innovation-boundaries.md
 │   ├── gain-measurement.md
+│   ├── page-skeletons.md
 │   └── failure-catalog.md
 └── examples/
     ├── README.md
@@ -130,7 +132,7 @@ submission/
 - `presentation.pptx`: editable deck.
 - `presentation.pdf` + `preview-XX.png`: real render when a renderer exists; otherwise `layout_proxy_XX.png` with explicit labelling.
 - `content_map.json`: per-slide claims, quotes, locators, verification flags.
-- `checks.json`: evidence, claim fidelity, per-slide numeric/table audit, deck consistency, structural, render and template integrity.
+- `checks.json`: evidence, claim fidelity, per-slide numeric/table/chart audit, deck consistency, structural, render and template integrity.
 - `deck_consistency.json`: planned text vs actual PPTX snapshot.
 - `review_report.json` / `review_report.md`: advisory quality flags and next actions.
 - `result.json`: contract-facing result; mirrors every requested `output_contract` key, with `null_reasons` where no value exists; also exposes top-level `version_history`, `deck_diff`, `speaker_notes`, `ops`, `limitations`.
@@ -141,7 +143,7 @@ submission/
 
 - **Quality-first authoring, deterministic build:** the recommended path gives the Agent a compact packet and asks it to write a short one-claim-per-slide workorder; extraction, construction, evidence/numeric checks, versioning and export remain deterministic. The one-command extractive baseline is the fallback for small edits or tight budgets.
 - **Evidence-first, controlled paraphrase allowed:** evidence quotes are always verbatim source sentences; slide claims/bullets may be shortened, paraphrased, translated or audience-adapted by an Agent, while numeric, direction and negation fidelity are verified. The deterministic planner remains extractive by default.
-- **Content contract:** each slide's numbers are checked only against its own evidence quotes/locators and metadata; table cells are checked against real source table cells; actual built PPTX text is compared back to the plan.
+- **Content contract:** each slide's numbers are checked only against its own evidence quotes/locators and metadata; table cells and chart values are checked against the cited real source table; actual built PPTX text is compared back to the plan.
 - **Layout hygiene:** claim-derived titles are trimmed at clause boundaries, and structural checks flag text overflow, overlapping text boxes, tiny non-title text, out-of-bounds shapes and distorted images without pretending to be a real Office render.
 - **Doc-type adaptation:** review/survey and theory papers get different slide-role sequences from empirical papers; titles avoid journal headers and figure captions.
 - **Real figures only:** embedded/input images reveal captions and locators; vector/multi-panel figures are saved as clearly labelled real PDF page crops (`kind=page_crop`) with PyMuPDF when available and a Poppler-only fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow) otherwise; DOCX embedded images are mapped to nearby captions. Never redrawn.
@@ -153,7 +155,9 @@ submission/
 - **Part-level editing:** edit mode copies the starting deck and changes only requested shapes/slides; a before/after snapshot produces the per-slide diff. Operations that cannot be matched are recorded rather than guessed.
 - **Honest export:** Office/PDF rendering is verified; without it the result is `partial` and previews are labelled proxies. Structural, evidence and numeric checks remain available.
 - **Versioned:** every run writes version snapshots and a rollback command; `rollback.py` verifies the restored file hash.
-- **Optional native table:** when the source is tabular or the task mentions a table, one conservative 2-6 column table is bound to a content slide; rows come from the extracted source table, with truncation stated.
+- **Optional native table or chart:** when the source is tabular or the task mentions a table, one conservative 2-6 column table is bound to a content slide; rows come from the extracted source table, with truncation stated. When the task asks for a chart/plot and the table has numeric columns, the planner binds a native editable column/line chart and audits every plotted value against that table.
+- **Source extraction cache:** `source_index.json`/`figure_index.json` are reused when the input fingerprint matches; `--no-reuse-extraction` forces a fresh pass. Change the workorder and rebuild without re-running PDF OCR/table extraction.
+- **Fallback parity:** the stdlib fallback preserves template parts, native tables, images, notes and edit operations; if a bound chart reaches the fallback, it is emitted as a native data table with an explicit `chart_downgraded_to_table_in_fallback` warning.
 
 ## Local tests
 
@@ -163,7 +167,7 @@ The included synthetic test is self-contained and does not use any official benc
 python scripts/smoke_test.py --root /tmp/ppt-smoke
 ```
 
-It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. The shipped `scripts/self_test.py` adds fast checks for edit-op parsing, claim-informed titles/notes, claim numeric/direction fidelity, per-slide numeric audit, table-cell audit, `edited_claims`, packet caps and contract-schema validation; `python scripts/self_test.py --full` also runs the synthetic smoke test. See `SUBMISSION.md` for local test results and limitations.
+It covers template-based generation, figure insertion, edit operations, diff, rollback and bare fallback. The shipped `scripts/self_test.py` adds fast checks for edit-op parsing, claim-informed titles/notes, claim numeric/direction fidelity, per-slide numeric audit, table-cell audit, native chart binding/value audit, `edited_claims`, packet caps and contract-schema validation; `python scripts/self_test.py --full` also runs the synthetic smoke test. `scripts/benchmark_ab.py` compares two output directories on machine metrics without inventing a quality score. See `SUBMISSION.md` for local test results and limitations.
 
 ## Rollback
 
@@ -176,7 +180,7 @@ python scripts/rollback.py \
 
 ## Limits
 
-- OCR and PDF table/layout extraction depend on the host tools and source quality; vector figure page crops use PyMuPDF or the Poppler fallback (`pdftotext`/`pdftoppm` + Pillow), otherwise embedded-raster extraction remains. XLSX extraction uses openpyxl when installed and a native OOXML XML fallback (shared/inline strings, multiple sheets, merged headers) otherwise.
+- OCR and PDF table/layout extraction depend on the host tools and source quality; vector figure page crops use PyMuPDF or the Poppler fallback (`pdftotext`/`pdftoppm` + Pillow), otherwise embedded-raster extraction remains. The `pdftotext -layout` table fallback is heuristic; use pdfplumber or verify table cells when tables are central. XLSX extraction uses openpyxl when installed and a native OOXML XML fallback (shared/inline strings, multiple sheets, merged headers) otherwise.
 - The deterministic planner is a conservative baseline; authoring a better `slide-workorder.json` via `authoring_packet.json` and rerunning is the intended way to improve narrative/audience/language quality without relaxing evidence checks.
 - The advisory review report is heuristic and may flag false positives; official scoring happens only on the platform.
 - No new statistics or plots are invented. Only supplied results and real images/tables/page crops are used.

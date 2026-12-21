@@ -32,8 +32,9 @@ The workorder is a deterministic recipe. `run_pipeline.py` can load one from `--
 | `evidence` | list[object] | quote/locator items; see below |
 | `figure` | object/null | real figure metadata |
 | `table` | object/null | real source table metadata |
+| `chart` | object/null | native editable chart from a real source table; see below |
 | `notes` | string | speaker notes |
-| `layout_hint` | string | `title`, `content`, `figure`, `table` |
+| `layout_hint` | string | `title`, `content`, `figure`, `table`, `chart` |
 | `evidence_optional` | bool | title/source/appendix slides may have no evidence |
 
 ## Evidence item
@@ -79,6 +80,28 @@ Only real files are inserted. `kind` may be `raster` (embedded/input image), `do
 
 Tables are copied from the extracted source table. Auto-planning binds one only when the source is tabular or the task mentions a table, and limits it to 2-6 columns and 10 rows. `numeric_audit` verifies every non-empty table cell against real source table cells (not just prose text); fabricated cells are errors.
 
+## Chart object
+
+```json
+{
+  "chart_id": "data-table1-chart",
+  "table_id": "data-table1",
+  "source_id": "data",
+  "locator": "rows 1-4",
+  "caption": "data — rows 1-4",
+  "title": "Control",
+  "kind": "column",
+  "categories": ["2020", "2021", "2022"],
+  "series": [
+    {"name": "Control", "values": [10.0, 12.5, 15.0], "values_raw": ["10.0", "12.5", "15.0"]}
+  ],
+  "truncated": false,
+  "data_binding": {"source_table_id": "data-table1", "category_column": "Year", "value_columns": ["Control"]}
+}
+```
+
+A chart is emitted only from numeric columns of a real extracted source table (CSV/XLSX/DOCX/PDF table); `kind` is `column`, `bar` or `line`. Auto-planning adds it only when the task mentions chart/plot and the table qualifies. `validate_workorder.py` checks the categories/series shape, and `numeric_audit` checks every plotted value against the cited source table (`chart_value_not_in_source_table`). In the stdlib fallback only, the chart is preserved as a native data table and `chart_downgraded_to_table_in_fallback` is recorded.
+
 ## Edit op object
 
 Every op has `op` (or alias `operation`/`action`/`type`) and `slide` (1-based), except whole-deck `replace_text` with `"scope": "all"`. `slide` may be a list such as `[2,3]` for range-safe content ops. See `template-and-edit-rules.md` for the field table and semantics; new semantic ops are `set_claim`, `delete_bullet` and `compress_slide`.
@@ -118,4 +141,4 @@ If `case.json` provides `output_contract` (list, dict, schema, or comma/newline 
 - `uncertainty` -> list of caveats,
 - paths/diffs/notes/versions -> corresponding artifact.
 
-`contract_fields` records how each key was mapped and its type; null values have a reason in `null_reasons`. `contract_validation` additionally checks top-level/nested JSON-schema `type`, `required` and basic item types against the mirrored result; type mismatches are reported in checks/exceptions and downgrade an otherwise complete run to `partial`.
+`contract_fields` records how each key was mapped and its type; null values have a reason in `null_reasons`. `contract_validation` additionally checks top-level/nested JSON-schema `type`, `required`, `enum` and basic item types against the mirrored result; mismatches are reported in checks/exceptions and downgrade an otherwise complete run to `partial`.

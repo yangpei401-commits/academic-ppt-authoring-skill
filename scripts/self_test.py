@@ -112,6 +112,26 @@ def _check_packet_cap() -> None:
     assert chunks
 
 
+def _check_chart_binding_and_audit() -> None:
+    si = _source_index()
+    si["tables"] = [{"id": "p-table1", "source_id": "p", "locator": "rows 1-3",
+                     "rows": [["Year", "Control", "Intervention"], ["2020", "10.0", "12.0"], ["2021", "12.5", "15.0"]]}]
+    si["documents"][0]["kind"] = "table"
+    spec = {"case_id": "synthetic-chart", "task_text": "Create exactly 3 slides and insert a native column chart from the table.",
+            "language": "en", "slide_count": 3, "slide_count_exact": True, "title": "Synthetic chart"}
+    plan = auto_plan(spec, si, {"figures": []})
+    assert len(plan["slides"]) == 3, len(plan["slides"])
+    charts = [s.get("chart") for s in plan["slides"] if s.get("chart")]
+    assert charts, [(s.get("role"), s.get("table"), s.get("chart")) for s in plan["slides"]]
+    assert charts[0]["series"] and charts[0]["categories"], charts[0]
+    audit = numeric_audit(plan, si, spec)
+    assert audit["issue_count"] == 0, audit["issues"]
+    tampered = {"slides": [{"chart": {"table_id": "p-table1", "categories": ["2020"], "series": [
+        {"name": "Control", "values": [99.9], "values_raw": ["99.9"]}]}}]}
+    bad = numeric_audit(tampered, si, spec)
+    assert any(i["type"] == "chart_value_not_in_source_table" for i in bad["issues"]), bad["issues"]
+
+
 def _check_contract_validation() -> None:
     contract = {"type": "object", "required": ["status", "summary"], "properties": {
         "status": {"type": "string"},
@@ -123,13 +143,17 @@ def _check_contract_validation() -> None:
     bad = {"status": "partial", "summary": "ok", "content_map": []}
     rep = validate_output_contract(bad, contract, list(contract["properties"].keys()))
     assert not rep["passed"] and any(i["type"] == "contract_type_mismatch" for i in rep["issues"]), rep
+    enum_contract = {"type": "object", "properties": {"status": {"type": "string", "enum": ["complete", "partial"]}}}
+    enum_bad = {"status": "done"}
+    rep2 = validate_output_contract(enum_bad, enum_contract, ["status"])
+    assert not rep2["passed"] and any(i["type"] == "contract_value_not_in_enum" for i in rep2["issues"]), rep2
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="also run the synthetic end-to-end smoke test")
     args = ap.parse_args()
-    checks = [_check_ops, _check_titles_and_notes, _check_claim_fidelity_and_numeric, _check_edited_claims, _check_packet_cap, _check_contract_validation]
+    checks = [_check_ops, _check_titles_and_notes, _check_claim_fidelity_and_numeric, _check_edited_claims, _check_packet_cap, _check_chart_binding_and_audit, _check_contract_validation]
     for fn in checks:
         fn()
         print(f"PASS {fn.__name__}")

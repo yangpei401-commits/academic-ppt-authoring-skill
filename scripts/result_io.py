@@ -122,6 +122,9 @@ def _validate_against_schema(value: Any, schema: Any, path: str, issues: list[di
             ok = actual in types or (actual == "number" and "integer" in types) or (actual == "integer" and "number" in types)
             if not ok:
                 issues.append({"type": "contract_type_mismatch", "path": path, "expected": sorted(types), "actual": actual, "severity": "error"})
+        enum = schema.get("enum")
+        if isinstance(enum, list) and value not in enum:
+            issues.append({"type": "contract_value_not_in_enum", "path": path, "severity": "error"})
         if isinstance(value, dict):
             req = schema.get("required")
             if isinstance(req, list):

@@ -14,7 +14,7 @@ Read `/app/work/authoring_packet.json` and check `packet_stats` / `packet_trunca
 - `task`: slide count, audience, language, constraints, output contract keys;
 - `documents`: extracted source files and title candidates;
 - `chunks`: source chunks with `source_id`, `locator`, `section`, `text`;
-- `tables` and `figures`: only these real objects may appear on slides;
+- `tables` and `figures`: only these real objects may appear on slides; a chart must be copied from a table's numeric columns;
 - `instructions.hard_rules` and `workorder_skeleton`.
 
 ## 2. Author `slide-workorder.json`
@@ -30,7 +30,8 @@ Keep the schema in `references/workorder-schema.md`. For every content slide:
    - do not introduce new entities, citations or conclusions.
 4. Keep 2–3 short support bullets where the source supports them (one clear claim and a real figure/table beat a wall of text); do not pad with unrelated sentences just to reach a count.
 5. Use `role` values adapted to the paper type: `background`, `landscape`, `theme`, `methods`, `result`, `limitation`, `conclusion`; `title` and `sources` may set `evidence_optional: true`.
-6. Figures must reference a packet figure `path`; tables must copy `rows` from a packet table. Never draw or invent a figure/table.
+6. Figures must reference a packet figure `path`; tables must copy `rows` from a packet table. A native chart must use `table_id`, `categories` and `series` from a packet table with numeric columns (column, bar or line). Never draw or invent a figure/table/chart.
+7. Use `references/page-skeletons.md` to check page role, evidence density and the page-by-page delivery checklist before finalizing.
 
 ## 3. Validate before building
 
@@ -41,7 +42,7 @@ python scripts/validate_workorder.py \
   --spec /app/work/case_contract.json
 ```
 
-The validator reports exact quote mismatches, numeric/direction/negation fidelity errors, per-slide numeric errors, fabricated table cells and missing figure paths. Fix errors before building; warnings are advisory.
+The validator reports exact quote mismatches, numeric/direction/negation fidelity errors, per-slide numeric errors, fabricated table cells/chart values and missing figure paths. Fix errors before building; warnings are advisory.
 
 ## 4. Build and review
 

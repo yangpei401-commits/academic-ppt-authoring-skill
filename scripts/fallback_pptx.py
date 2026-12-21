@@ -443,6 +443,28 @@ def _shape_plan_slide(
     claim = normalize_ws(plan.get("claim") or "")
     bullets = [normalize_ws(b) for b in (plan.get("bullets") or []) if normalize_ws(b)]
     table_obj = plan.get("table") if isinstance(plan.get("table"), dict) else None
+    chart_obj = plan.get("chart") if isinstance(plan.get("chart"), dict) else None
+    if chart_obj and not table_obj:
+        # No chart part writer in the stdlib fallback: keep the bound data as a
+        # native table and state the downgrade explicitly.
+        cats = list(chart_obj.get("categories") or [])
+        series = [s for s in (chart_obj.get("series") or []) if isinstance(s, dict)]
+        if cats and series:
+            rows = [["Category"] + [str(s.get("name") or "Series") for s in series]]
+            for i, cat in enumerate(cats):
+                row = [str(cat)]
+                for s in series:
+                    raw = s.get("values_raw") if isinstance(s.get("values_raw"), list) else []
+                    vals = s.get("values") if isinstance(s.get("values"), list) else []
+                    row.append(str(raw[i]) if i < len(raw) else (str(vals[i]) if i < len(vals) else ""))
+                rows.append(row)
+            table_obj = {
+                "rows": rows[:13],
+                "caption": normalize_ws(chart_obj.get("caption") or "Source chart data"),
+                "locator": chart_obj.get("locator") or "",
+                "truncated": bool(chart_obj.get("truncated")),
+            }
+            warnings.append("chart_downgraded_to_table_in_fallback")
     if table_obj and image_info:
         table_obj = None
     notes = plan.get("notes") or ""

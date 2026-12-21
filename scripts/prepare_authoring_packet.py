@@ -152,6 +152,7 @@ def main() -> int:
                 "source_id": d.get("source_id"), "name": d.get("name"), "kind": d.get("kind"),
                 "pages": d.get("pages"), "extraction_method": d.get("extraction_method"),
                 "title_candidate": d.get("title_candidate"), "chunk_count": d.get("chunk_count"),
+                "identifiers": d.get("identifiers") or [],
             }
             for d in source_index.get("documents", [])
         ],

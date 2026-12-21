@@ -52,8 +52,8 @@ def build_review_report(
             ev = s.get("evidence") or []
             if not ev:
                 flags.append({"type": "content_slide_no_evidence", "slide": i, "severity": "warning", "message": "Content slide has no evidence quote."})
-            if not (s.get("bullets") or []) and not s.get("figure") and not s.get("table"):
-                flags.append({"type": "sparse_content_slide", "slide": i, "severity": "info", "message": "Slide has only a claim (no bullets/figure/table)."})
+            if not (s.get("bullets") or []) and not s.get("figure") and not s.get("table") and not s.get("chart"):
+                flags.append({"type": "sparse_content_slide", "slide": i, "severity": "info", "message": "Slide has only a claim (no bullets/figure/table/chart)."})
     for i, sl in enumerate(actual_slides, start=1):
         chars = int(sl.get("char_count") or len(str(sl.get("text") or "")))
         if chars > 1700:
@@ -80,11 +80,12 @@ def build_review_report(
     figs = figure_index.get("figures") or []
     used_fig_slides = [s for s in slides if s.get("figure")]
     used_tables = [s for s in slides if s.get("table")]
+    used_charts = [s for s in slides if s.get("chart")]
     if figs and not used_fig_slides:
         first = figs[0]
         flags.append({"type": "figures_unused", "severity": "info", "figure_id": first.get("id"), "caption_excerpt": (first.get("caption") or "")[:120], "message": f"{len(figs)} figure candidate(s) extracted but none bound to slides; first={first.get('id')} {first.get('label') or ''}".strip()})
     source_tables = source_index.get("tables") or []
-    if source_tables and not used_tables:
+    if source_tables and not used_tables and not used_charts:
         flags.append({"type": "tables_unused", "severity": "info", "message": f"{len(source_tables)} source table(s) available but none bound to slides."})
     if resources is not None and not resources.get("found"):
         flags.append({"type": "resources_yaml_not_found", "severity": "info", "message": "environment/resources.yaml was not found; renderer discovery used PATH/known paths."})
@@ -98,7 +99,7 @@ def build_review_report(
         if t == "content_slide_no_evidence":
             return f"Add one verbatim evidence quote from source_index.json to slide {slide}; do not paraphrase the quote."
         if t == "sparse_content_slide":
-            return f"Add one same-section support bullet or bind a real caption-matched figure/table to slide {slide}."
+            return f"Add one same-section support bullet or bind a real caption-matched figure/table/chart to slide {slide}."
         if t == "dense_actual_slide":
             return f"Split or trim slide {slide} to <=1200 chars; move detail to speaker notes."
         if t in {"missing_conclusion_role", "missing_background_role"}:
@@ -157,6 +158,7 @@ def build_review_report(
             "figures_bound": len(used_fig_slides),
             "table_candidates": len(source_tables),
             "tables_bound": len(used_tables),
+            "charts_bound": len(used_charts),
             "unparsed_ops": len(unparsed),
             "quality_flag_count": len(flags),
             "error_flag_count": error_count,

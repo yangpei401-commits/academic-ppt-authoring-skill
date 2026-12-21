@@ -39,6 +39,9 @@
 | `missing_speaker_notes` | `checks.structural.issues` | A slide lacks notes; add notes in workorder. |
 | `unresolved_placeholder_text` | `checks.structural.issues` | Text contains "Click to add", "Lorem ipsum", "TODO", "TBD". |
 | `figure_missing` / `figure_insert_failed` | `partial_reasons` | Figure path missing or insertion failed; no fabricated replacement. |
+| `chart_value_not_in_source_table` | `checks.numeric_audit.issues` | A plotted chart value is not in the cited source table; do not invent chart data. |
+| `chart_insert_failed` | `build_report.warnings` | Native chart insertion failed; inspect chart object and deck. |
+| `chart_downgraded_to_table_in_fallback` | `build_report.warnings` | Stdlib fallback cannot emit a chart part; data is preserved as a native table. |
 | `table_insert_failed` | `build_report.warnings` | Native table insertion failed; inspect deck. |
 | `office_renderer_not_found` | `checks.render.warnings` | No LibreOffice/office-renderer found. Install or set `OFFICE_RENDERER_BIN`/`OFFICE_RENDERER_CMD`. |
 | `renderer_exit_N` | `checks.render.errors` | Renderer command failed; try a supported invocation or set `OFFICE_RENDERER_CMD`. |

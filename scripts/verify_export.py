@@ -450,7 +450,9 @@ def _metadata_allowed(spec: dict[str, Any], source_index: dict[str, Any]) -> set
     for d in source_index.get("documents", []):
         allowed.update(numeric_tokens(d.get("name", "")))
         allowed.update(numeric_tokens(d.get("title_candidate", "")))
-    allowed.update({str(i) for i in range(1, 41)})
+    # Page numbers are added per slide below; do not blanket-allow 1..40.
+    if spec.get("slide_count"):
+        allowed.update(numeric_tokens(str(spec.get("slide_count"))))
     return allowed
 
 
@@ -460,6 +462,9 @@ def _slide_allowed_numbers(slide: dict[str, Any], spec: dict[str, Any], source_i
     A number that exists only on another page/source is not allowed here.
     """
     allowed = _metadata_allowed(spec, source_index)
+    # A slide may mention its own page number / id, but not arbitrary small integers.
+    for key in ("slide", "index", "id", "slide_number", "label"):
+        allowed.update(numeric_tokens(str(slide.get(key) or "")))
     for ev in slide.get("evidence") or []:
         if isinstance(ev, dict):
             allowed.update(numeric_tokens(ev.get("quote", "")))
@@ -472,6 +477,10 @@ def _slide_allowed_numbers(slide: dict[str, Any], spec: dict[str, Any], source_i
     if isinstance(table, dict):
         allowed.update(numeric_tokens(str(table.get("locator") or "")))
         allowed.update(numeric_tokens(str(table.get("caption") or "")))
+    chart = slide.get("chart")
+    if isinstance(chart, dict):
+        allowed.update(numeric_tokens(str(chart.get("locator") or "")))
+        allowed.update(numeric_tokens(str(chart.get("caption") or "")))
     return allowed
 
 
@@ -536,6 +545,51 @@ def _audit_tables(slide: dict[str, Any], idx: int, source_index: dict[str, Any])
     return checked, issues
 
 
+def _audit_charts(slide: dict[str, Any], idx: int, source_index: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+    """Audit chart values against the real source table that produced them."""
+    chart = slide.get("chart")
+    if not isinstance(chart, dict) or not chart.get("series"):
+        return 0, []
+    source_tables = source_index.get("tables") or []
+    tid = str(chart.get("table_id") or chart.get("source_id") or "")
+    matched = [t for t in source_tables if str(t.get("id")) == tid or str(t.get("table_id")) == tid or t.get("source_id") == chart.get("source_id")]
+    if not matched:
+        matched = source_tables
+    source_cells: set[str] = set()
+    for t in matched:
+        for r in t.get("rows") or []:
+            for cell in r:
+                cell_s = normalize_match(str(cell))
+                if cell_s:
+                    source_cells.add(cell_s)
+    source_numeric = set()
+    for cell in source_cells:
+        source_numeric.update(numeric_tokens(cell))
+    issues: list[dict[str, Any]] = []
+    checked = 0
+    for si, series in enumerate(chart.get("series") or [], start=1):
+        if not isinstance(series, dict):
+            continue
+        raw_values = series.get("values_raw") if isinstance(series.get("values_raw"), list) else []
+        values = series.get("values") if isinstance(series.get("values"), list) else []
+        for vi, value in enumerate(values, start=1):
+            checked += 1
+            raw = str(raw_values[vi - 1]) if vi - 1 < len(raw_values) else str(value)
+            raw_norm = normalize_match(raw)
+            nums = set(numeric_tokens(raw))
+            found = raw_norm in source_cells or (bool(nums) and nums.issubset(source_numeric))
+            if not found:
+                issues.append({
+                    "type": "chart_value_not_in_source_table",
+                    "slide": idx,
+                    "series": si,
+                    "index": vi,
+                    "value": raw[:80],
+                    "severity": "error",
+                })
+    return checked, issues
+
+
 # Kept for backward compatibility with callers that imported the old helper.
 def _allowed_numbers(source_index: dict[str, Any], workorder: dict[str, Any], spec: dict[str, Any]) -> set[str]:
     allowed = _metadata_allowed(spec, source_index)
@@ -548,8 +602,13 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
     issues: list[dict[str, Any]] = []
     checked = 0
     table_checked = 0
+    chart_checked = 0
     for pos, s in enumerate(workorder.get("slides") or [], start=1):
         idx = int(s.get("slide") or pos)
+        if s.get("role") == "sources":
+            # Source-list bullets are extraction metadata (file counts, page counts,
+            # identifiers), not scientific claims; the deck still exposes them.
+            continue
         allowed = _slide_allowed_numbers(s, spec, source_index)
         content_fields: list[tuple[str, str]] = [
             ("title", str(s.get("title") or "")),
@@ -584,14 +643,18 @@ def numeric_audit(workorder: dict[str, Any], source_index: dict[str, Any], spec:
                 })
         t_checked, t_issues = _audit_tables(s, idx, source_index)
         table_checked += t_checked
+        c_checked, c_issues = _audit_charts(s, idx, source_index)
+        chart_checked += c_checked
         issues.extend(t_issues)
+        issues.extend(c_issues)
     return {
         "checked_tokens": checked,
         "table_cells_checked": table_checked,
+        "chart_values_checked": chart_checked,
         "issue_count": len(issues),
         "issues": issues,
         "allowed_token_count": sum(len(_slide_allowed_numbers(s, spec, source_index)) for s in workorder.get("slides") or []),
-        "scope": "per_slide_evidence_plus_table_cells",
+        "scope": "per_slide_evidence_plus_table_cells_and_chart_values",
     }
 
 
@@ -847,7 +910,7 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
     n = len(slides)
     target = spec.get("slide_count")
     exact = bool(spec.get("slide_count_exact"))
-    if spec.get("mode") == "generate" and exact and target and n != int(target):
+    if spec.get("mode") in {"generate", "edit"} and exact and target and n != int(target):
         issues.append({"type": "slide_count_mismatch", "expected": int(target), "actual": n, "severity": "error"})
     if spec.get("min_slides") and n < int(spec["min_slides"]):
         issues.append({"type": "slide_count_below_min", "min": spec["min_slides"], "actual": n, "severity": "error"})
@@ -862,6 +925,16 @@ def structural_checks(pptx_path: str | os.PathLike[str], spec: dict[str, Any], b
                 title = normalize_ws(slide.shapes.title.text)
         except Exception:
             pass
+        if not title:
+            for shape in slide.shapes:
+                try:
+                    if str(getattr(shape, "name", "") or "").strip().lower() in {"title", "slide title", "标题"} and getattr(shape, "has_text_frame", False):
+                        cand = normalize_ws(shape.text or "")
+                        if cand:
+                            title = cand
+                            break
+                except Exception:
+                    continue
         all_texts: list[str] = []
         overflow_shapes: list[dict[str, Any]] = []
         out_of_bounds: list[dict[str, Any]] = []

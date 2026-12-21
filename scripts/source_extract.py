@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from common import ensure_dir, normalize_ws, read_json, read_text, sentence_split, sha256_bytes, sha256_file, write_json
+from common import ensure_dir, normalize_ws, read_json, read_text, sentence_split, sha256_bytes, sha256_file, source_fingerprint, write_json
 
 CAPTION_RE = re.compile(r"^\s*((?:Fig(?:ure)?\.?)|(?:Table))\s*([0-9]+[A-Za-z]?)\b[.:]?\s*(.*)", re.I)
 CAPTION_SEARCH_RE = re.compile(r"(?:^|\s)((?:Fig(?:ure)?\.?)|(?:Table))\s*([0-9]+[A-Za-z]?)\b[.:]?\s*(.*)", re.I)
@@ -64,6 +64,32 @@ def _clean_text(text: str) -> str:
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def _doc_identifiers(chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Collect only identifiers that literally occur in extracted source text."""
+    text = "\n".join(str(c.get("text") or "") for c in chunks[:120])
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in re.finditer(r"\b10\.\d{4,9}/[^\s\"'<>]+", text, re.I):
+        value = m.group(0).rstrip(".,;:)]}，。；：）")
+        key = ("doi", value.lower())
+        if key not in seen:
+            seen.add(key)
+            out.append({"type": "doi", "value": value})
+    for m in re.finditer(r"\barXiv\s*:\s*([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)", text, re.I):
+        value = m.group(1)
+        key = ("arxiv", value.lower())
+        if key not in seen:
+            seen.add(key)
+            out.append({"type": "arxiv", "value": value})
+    for m in re.finditer(r"\bPMID\s*:?\s*(\d{6,9})\b", text, re.I):
+        value = m.group(1)
+        key = ("pmid", value)
+        if key not in seen:
+            seen.add(key)
+            out.append({"type": "pmid", "value": value})
+    return out
 
 
 def _looks_like_heading(line: str) -> bool:
@@ -302,6 +328,120 @@ def _extract_pdf_text(path: Path, source_id: str, work_dir: Path) -> tuple[list[
     return chunks, [], meta
 
 
+def _extract_pdf_tables_layout(path: Path, source_id: str, work_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Conservative layout-table fallback from pdftotext -layout (Poppler)."""
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        return [], ["pdftotext_not_found_for_pdf_tables"]
+    warnings: list[str] = []
+    tables: list[dict[str, Any]] = []
+    fd, tmp_name = tempfile.mkstemp(prefix="layout-", suffix=".txt", dir=str(work_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        # Relative paths + cwd avoid non-ASCII absolute-path issues in Poppler.
+        try:
+            rel_in = str(path.resolve().relative_to(work_dir.resolve()))
+        except Exception:
+            rel_in = str(path)
+        code, _, err = _run([pdftotext, "-layout", rel_in, tmp.name], timeout=120, cwd=str(work_dir.resolve()))
+        if code != 0 or not tmp.exists():
+            return [], [f"pdf_layout_tables_failed:{err[:120]}"]
+        pages = tmp.read_text(encoding="utf-8", errors="ignore").split("\f")
+        if pages and not pages[-1].strip():
+            pages = pages[:-1]
+        for pi, page in enumerate(pages, start=1):
+            lines = [ln.replace("\x00", "").rstrip() for ln in page.replace("\r\n", "\n").splitlines()]
+            block: list[list[str]] = []
+            def flush() -> None:
+                nonlocal block
+                if len(block) < 2:
+                    block = []
+                    return
+                ncols = max(len(r) for r in block)
+                numeric_rows = sum(1 for r in block if sum(1 for c in r if _has_digit(c)) >= 2)
+                numeric_cells = sum(1 for r in block for c in r if _has_digit(c))
+                all_cells = [c for r in block for c in r]
+                avg_len = sum(len(c) for c in all_cells) / max(1, len(all_cells))
+                if ncols >= 2 and numeric_rows >= 1 and numeric_cells >= 2 and avg_len <= 45:
+                    rows = [[normalize_ws(c) for c in r] for r in block if any(normalize_ws(c) for c in r)]
+                    if len(rows) >= 2:
+                        tables.append({
+                            "id": f"{source_id}-table{len(tables) + 1}",
+                            "source_id": source_id,
+                            "locator": f"p.{pi} layout table {len(tables) + 1}",
+                            "page": pi,
+                            "rows": rows,
+                            "extraction": "pdftotext_layout_heuristic",
+                        })
+                block = []
+            for ln in lines:
+                if not ln.strip():
+                    flush()
+                    continue
+                cells = [normalize_ws(c) for c in re.split(r"\t+|\s{2,}", ln.strip()) if normalize_ws(c)]
+                if len(cells) >= 2:
+                    block.append(cells)
+                else:
+                    flush()
+            flush()
+    except Exception as exc:
+        warnings.append(f"pdf_layout_tables_failed:{exc}")
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return tables, warnings
+
+
+def _has_digit(value: Any) -> bool:
+    return any(ch.isdigit() for ch in str(value or ""))
+
+
+def _extract_pdf_tables(path: Path, source_id: str, work_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Optional structured PDF tables via pdfplumber; fall back to layout text."""
+    warnings: list[str] = []
+    tables: list[dict[str, Any]] = []
+    if not _has_module("pdfplumber"):
+        ltables, lwarn = _extract_pdf_tables_layout(path, source_id, work_dir)
+        return ltables, (["pdfplumber_not_available_for_pdf_tables"] + lwarn) if not ltables else lwarn
+    budget = float(os.environ.get("PPT_PDF_TABLE_BUDGET_SEC", "60") or "60")
+    start = time.time()
+    try:
+        import pdfplumber  # type: ignore
+
+        with pdfplumber.open(str(path)) as pdf:
+            for pi, page in enumerate(pdf.pages, start=1):
+                if time.time() - start > budget:
+                    warnings.append("pdf_table_budget_exhausted")
+                    break
+                try:
+                    raw_tables = page.extract_tables() or []
+                except Exception as exc:
+                    warnings.append(f"pdf_table_page_failed:{pi}:{exc}")
+                    continue
+                for ti, raw in enumerate(raw_tables, start=1):
+                    rows = [[normalize_ws("" if c is None else str(c)) for c in row] for row in (raw or []) if isinstance(row, list)]
+                    rows = [r for r in rows if any(r)]
+                    if len(rows) < 2 or len(rows[0]) < 2:
+                        continue
+                    tables.append({
+                        "id": f"{source_id}-table{len(tables) + 1}",
+                        "source_id": source_id,
+                        "locator": f"p.{pi} Table {ti}",
+                        "page": pi,
+                        "rows": rows,
+                    })
+    except Exception as exc:
+        warnings.append(f"pdf_table_extraction_failed:{exc}")
+    if not tables:
+        ltables, lwarn = _extract_pdf_tables_layout(path, source_id, work_dir)
+        tables.extend(ltables)
+        warnings.extend(lwarn)
+    return tables, warnings
+
+
 def _extract_docx(path: Path, source_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     tables: list[dict[str, Any]] = []
@@ -377,7 +517,29 @@ def _extract_docx(path: Path, source_id: str) -> tuple[list[dict[str, Any]], lis
                 "text": text,
                 "hash": sha256_bytes(text.encode("utf-8")),
             })
-        return chunks, [], {"kind": "docx", "pages": None, "extraction_method": "document_xml", "warnings": warnings, "title_candidate": title_candidate or path.stem}
+        for ti, tbl in enumerate(root.findall(".//w:tbl", ns), start=1):
+            rows: list[list[str]] = []
+            for tr in tbl.findall("./w:tr", ns):
+                cells: list[str] = []
+                for tc in tr.findall("./w:tc", ns):
+                    paras_tc = ["".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in tc.findall("./w:p", ns)]
+                    cells.append(normalize_ws(" ".join(x for x in paras_tc if x)))
+                if any(cells):
+                    rows.append(cells)
+            if not rows:
+                continue
+            tbody = "\n".join(" | ".join(r) for r in rows)
+            tables.append({"id": f"{source_id}-table{ti}", "source_id": source_id, "locator": f"Table {ti}", "rows": rows})
+            chunks.append({
+                "id": f"{source_id}-t{ti}",
+                "source_id": source_id,
+                "locator": f"Table {ti} rows 1-{len(rows)}",
+                "page": None,
+                "section": section,
+                "text": tbody,
+                "hash": sha256_bytes(tbody.encode("utf-8")),
+            })
+        return chunks, tables, {"kind": "docx", "pages": None, "extraction_method": "document_xml", "warnings": warnings, "title_candidate": title_candidate or path.stem}
     except Exception as exc:
         warnings.append(f"docx_xml_failed:{exc}")
     return chunks, tables, {"kind": "docx", "pages": None, "extraction_method": "none", "warnings": warnings + ["docx_extraction_failed"]}
@@ -1264,6 +1426,10 @@ def extract_all(spec: dict[str, Any], work_dir: str | os.PathLike[str]) -> tuple
         try:
             if ext == ".pdf":
                 doc_chunks, doc_tables, meta = _extract_pdf_text(path, source_id, work_dir)
+                pdf_tables, ptwarn = _extract_pdf_tables(path, source_id, work_dir)
+                if pdf_tables:
+                    doc_tables = list(doc_tables) + pdf_tables
+                warnings.extend(ptwarn)
                 figs, fwarn = _extract_pdf_figures(path, source_id, figure_dir)
                 figures.extend(figs)
                 warnings.extend(fwarn)
@@ -1333,6 +1499,7 @@ def extract_all(spec: dict[str, Any], work_dir: str | os.PathLike[str]) -> tuple
             "sha256": sha256_file(path),
             "size_bytes": path.stat().st_size,
             "chunk_count": len(doc_chunks),
+            "identifiers": _doc_identifiers(doc_chunks),
         })
         chunks.extend(doc_chunks)
         tables.extend(doc_tables)
@@ -1347,8 +1514,10 @@ def extract_all(spec: dict[str, Any], work_dir: str | os.PathLike[str]) -> tuple
         if c["id"] not in seen_chunk:
             seen_chunk.add(c["id"])
             unique_chunks.append(c)
+    fingerprint = source_fingerprint(spec)
     source_index = {
         "schema_version": "source-index/v1",
+        "input_fingerprint": fingerprint,
         "documents": documents,
         "chunks": unique_chunks,
         "tables": tables,
@@ -1362,9 +1531,14 @@ def extract_all(spec: dict[str, Any], work_dir: str | os.PathLike[str]) -> tuple
     }
     figure_index = {
         "schema_version": "figure-index/v1",
+        "input_fingerprint": fingerprint,
         "figures": figures,
         "warnings": sorted(set(warnings)),
     }
     write_json(work_dir / "source_index.json", source_index)
     write_json(work_dir / "figure_index.json", figure_index)
+    try:
+        (work_dir / "extract_fingerprint.txt").write_text(fingerprint + "\n", encoding="utf-8")
+    except Exception:
+        pass
     return source_index, figure_index

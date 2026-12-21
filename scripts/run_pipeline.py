@@ -11,6 +11,7 @@ the editable deck exists so partial progress is never lost.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,6 +44,36 @@ from verify_export import (
 from result_io import build_result, write_result
 from resource_probe import probe_resources
 from review_report import build_review_report
+
+
+def _source_fingerprint(spec: dict[str, Any]) -> str:
+    """Content fingerprint for reusable source extraction (not templates/decks)."""
+    h = hashlib.sha256()
+    paths: list[Path] = []
+    for key in ("case_file", "task_file"):
+        if spec.get(key):
+            paths.append(Path(str(spec[key])))
+    for item in (spec.get("source_files") or []) + (spec.get("figure_files") or []):
+        p = item.get("path") if isinstance(item, dict) else item
+        if p:
+            paths.append(Path(str(p)))
+    seen: set[str] = set()
+    for p in sorted(paths, key=lambda x: str(x)):
+        try:
+            if not p.exists() or not p.is_file():
+                continue
+            key = str(p.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            h.update(p.name.encode("utf-8", "ignore"))
+            h.update(str(p.stat().st_size).encode("ascii"))
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+        except Exception:
+            h.update(str(p).encode("utf-8", "ignore"))
+    return h.hexdigest()
 
 # Prefer the full python-pptx implementation. If it is not installed (or the
 # fallback is explicitly forced for testing), use the standard-library OOXML
@@ -312,8 +343,26 @@ def run(args: argparse.Namespace) -> int:
     source_index: dict[str, Any] = {"documents": [], "chunks": [], "tables": [], "warnings": [], "stats": {}}
     figure_index: dict[str, Any] = {"figures": [], "warnings": []}
     try:
-        source_index, figure_index = extract_all(spec, work_dir)
-        _log(log_path, f"STEP extract_sources ok documents={len(source_index.get('documents', []))} chunks={len(source_index.get('chunks', []))} figures={len(figure_index.get('figures', []))}")
+        fingerprint = _source_fingerprint(spec)
+        fp_path = work_dir / "extract_fingerprint.txt"
+        src_path = work_dir / "source_index.json"
+        fig_path = work_dir / "figure_index.json"
+        reused = False
+        if getattr(args, "reuse_extraction", True) and fp_path.exists() and src_path.exists() and fig_path.exists():
+            try:
+                old_fp = fp_path.read_text(encoding="utf-8").strip()
+                if old_fp == fingerprint:
+                    source_index = read_json(src_path, {})
+                    figure_index = read_json(fig_path, {})
+                    reused = bool(source_index.get("chunks") is not None and figure_index.get("figures") is not None)
+            except Exception:
+                reused = False
+        if reused:
+            _log(log_path, f"STEP extract_sources reused fingerprint={fingerprint[:12]} chunks={len(source_index.get('chunks', []))} figures={len(figure_index.get('figures', []))}")
+        else:
+            source_index, figure_index = extract_all(spec, work_dir)
+            fp_path.write_text(fingerprint + "\n", encoding="utf-8")
+            _log(log_path, f"STEP extract_sources ok documents={len(source_index.get('documents', []))} chunks={len(source_index.get('chunks', []))} figures={len(figure_index.get('figures', []))}")
     except Exception as exc:
         fatal_errors.append(f"extract_sources failed: {exc}")
         _log(log_path, f"STEP extract_sources ERROR {exc}")
@@ -739,6 +788,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slide-count", type=int, default=None, help="Override exact slide count")
     parser.add_argument("--language", default="auto", help="auto|en|zh or language tag")
     parser.add_argument("--no-render", action="store_true", help="Skip Office/PDF rendering (debug only; status becomes partial)")
+    parser.add_argument("--reuse-extraction", dest="reuse_extraction", action="store_true", default=True, help="Reuse source_index/figure_index when input fingerprint matches (default: on)")
+    parser.add_argument("--no-reuse-extraction", dest="reuse_extraction", action="store_false", help="Force re-extraction from input sources")
     args = parser.parse_args(argv)
     try:
         return run(args)

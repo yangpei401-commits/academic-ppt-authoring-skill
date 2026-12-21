@@ -52,11 +52,11 @@ Allowed tokens for each slide come only from:
 
 - that slide's evidence quotes and locators,
 - that slide's real figure/table locators and captions,
-- task metadata such as title, audience, case id, footer,
+- task metadata such as title, audience, case id, footer, requested slide count,
 - source document names and extracted title candidates,
-- small integers `1..40` for slide/role numbering.
+- the slide's own id/label and page number (no blanket small-integer range).
 
-This is deliberately **per-slide**: a number that exists only on another page/source is not allowed here. Slide claim/title text is never added to the allowed set. Errors have severity `error`; note-only issues have `warning`. Every non-empty table cell is also checked against real source table cells; fabricated numeric table cells are errors.
+This is deliberately **per-slide**: a number that exists only on another page/source is not allowed here. Slide claim/title text is never added to the allowed set. Errors have severity `error`; note-only issues have `warning`. Every non-empty table cell is checked against real source table cells; every chart value is checked against the cited source table (`chart_value_not_in_source_table`). Fabricated numeric cells or plotted values are errors.
 
 ## Deck and edit-mode consistency
 
@@ -74,7 +74,8 @@ This is deliberately **per-slide**: a number that exists only on another page/so
 - Edit ops that failed are reported.
 - Renderer manifest missing fonts and blank preview pages are recorded as warnings when available.
 - PDF page-crop figures can come from PyMuPDF or a Poppler fallback (`pdftotext -bbox-layout` + `pdftoppm` + Pillow); both are labelled real crops. DOCX embedded media is mapped to nearby captions; XLSX uses openpyxl or an OOXML XML fallback including merged headers.
-- `contract_validation` checks mirrored output-contract keys against basic JSON-schema types/required nested keys; type mismatches are errors.
+- `contract_validation` checks mirrored output-contract keys against basic JSON-schema types/required/enum nested keys; type or enum mismatches are errors.
+- Extraction is cached by an input content fingerprint; `--no-reuse-extraction` forces a fresh pass. Reused extraction is logged and keeps the same `source_index.json` / `figure_index.json`.
 - `PPT_OCR_BUDGET_SEC` and `PPT_RENDER_BUDGET_SEC` cap worst-case OCR/render attempts; budget exhaustion is reported explicitly.
 
 ## Render status

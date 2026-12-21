@@ -6,8 +6,8 @@
 2. Record hashes of `ppt/slideMasters/`, `ppt/slideLayouts/` and `ppt/theme/` XML parts.
 3. Delete only the template's example slides and their relationships. Do not delete or rewrite masters, layouts or themes.
 4. Add slides using the template's layouts chosen by role (`title`, `content`, `figure`, `table`).
-5. Populate title/body placeholders where available; explicit text boxes only when the layout lacks them.
-6. Add real figures, real tables, evidence markers, slide numbers, optional footer and speaker notes.
+5. Populate title/body placeholders where available, including name-based slots (`Title`, `Subtitle`, `Content`, `Body`) when a template uses nonstandard placeholder types; explicit text boxes only when the layout lacks them.
+6. Add real figures, real tables or native charts, evidence markers, slide numbers, optional footer and speaker notes.
 7. Recompute package hashes and compare. A notes-master theme added by `python-pptx` (for example `ppt/theme/theme2.xml`) is allowed; changed/removed original parts or added master/layout parts mark template integrity as changed.
 
 If no template is supplied and the task/case does not request one, a bare 16:9 deck is valid; `template_missing_using_bare_16x9_deck` may be logged as build provenance but is not treated as a missing requirement. If a template is requested but absent, the same warning is recorded and `partial_reasons` includes `template_missing` / `template_missing_fallback`; template inheritance is reported as unverified.
@@ -63,6 +63,7 @@ Natural-language semantic requests (compress/expand, audience change, translatio
 - Edit mode writes `v001_start.pptx` (starting deck) and `v002_final.pptx`.
 - `version_history.json` stores each version's id, path, parent, reason, slide count, SHA-256 and creation time.
 - `rollback.py` copies the selected version to `--target`, verifies the SHA-256 and appends a line to `run_log.md` when available.
+- If the edit build raises while applying ops, the output is restored from the starting deck and the build warning `edit_aborted_restored_starting_deck:<error>` is recorded instead of shipping a half-edited file.
 
 ```bash
 python scripts/rollback.py \

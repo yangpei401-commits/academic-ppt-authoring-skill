@@ -123,12 +123,7 @@ def snapshot_deck(path: str | os.PathLike[str]) -> dict[str, Any]:
     prs = Presentation(str(path))
     slides: list[dict[str, Any]] = []
     for idx, slide in enumerate(prs.slides, start=1):
-        title = ""
-        try:
-            if slide.shapes.title is not None:
-                title = normalize_ws(slide.shapes.title.text)
-        except Exception:
-            pass
+        title = _slide_title_text(slide)
         texts: list[str] = []
         images: list[str] = []
         shape_count = 0
@@ -216,7 +211,7 @@ def _layout_profile(layout: Any) -> dict[str, Any]:
             has_picture = True
         elif t in BODY_TYPES:
             body_count += 1
-        elif ph.has_text_frame and t not in META_TYPES:
+        elif ph.has_text_frame and (t not in META_TYPES or _is_named_body(ph)):
             body_count += 1
     return {
         "layout": layout,
@@ -498,6 +493,58 @@ def _add_table(slide: Any, rect: tuple[int, int, int, int], rows: list[list[str]
         return None
 
 
+def _add_chart(slide: Any, rect: tuple[int, int, int, int], chart_obj: dict[str, Any], style: dict[str, Any]) -> Any | None:
+    """Insert a native editable PowerPoint chart from real table columns."""
+    try:
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+
+        categories = [str(c) for c in (chart_obj.get("categories") or [])]
+        series_list = [s for s in (chart_obj.get("series") or []) if isinstance(s, dict)]
+        if not categories or not series_list:
+            return None
+        data = CategoryChartData()
+        data.categories = categories
+        for s in series_list:
+            values = [float(v) for v in (s.get("values") or [])]
+            if len(values) < len(categories):
+                values += [0.0] * (len(categories) - len(values))
+            data.add_series(str(s.get("name") or "Series"), values[:len(categories)])
+        kind = str(chart_obj.get("kind") or "column").lower()
+        if kind == "line":
+            ctype = XL_CHART_TYPE.LINE_MARKERS
+        elif kind == "bar":
+            ctype = XL_CHART_TYPE.BAR_CLUSTERED
+        else:
+            ctype = XL_CHART_TYPE.COLUMN_CLUSTERED
+        left, top, width, height = rect
+        gframe = slide.shapes.add_chart(ctype, left, top, width, height, data)
+        chart = gframe.chart
+        chart.has_title = True
+        try:
+            chart.chart_title.text_frame.text = str(chart_obj.get("title") or "Source data")
+            for p in chart.chart_title.text_frame.paragraphs:
+                for run in p.runs:
+                    run.font.size = Pt(10.5)
+                    run.font.bold = True
+        except Exception:
+            pass
+        chart.has_legend = len(series_list) > 1
+        if chart.has_legend:
+            try:
+                chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+                chart.legend.include_in_layout = False
+            except Exception:
+                pass
+        try:
+            chart.value_axis.has_major_gridlines = True
+        except Exception:
+            pass
+        return gframe
+    except Exception:
+        return None
+
+
 def _get_ph_type(shape: Any) -> Any:
     try:
         if shape.is_placeholder:
@@ -505,6 +552,34 @@ def _get_ph_type(shape: Any) -> Any:
     except Exception:
         pass
     return None
+
+
+def _ph_name(shape: Any) -> str:
+    try:
+        return str(getattr(shape, "name", "") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _is_named_body(shape: Any) -> bool:
+    return any(k in _ph_name(shape) for k in ("content", "body", "text placeholder", "main content", "正文", "内容"))
+
+
+def _slide_title_text(slide: Any) -> str:
+    """Title text for both placeholder templates and bare textbox decks."""
+    try:
+        if slide.shapes.title is not None:
+            t = normalize_ws(slide.shapes.title.text or "")
+            if t:
+                return t
+    except Exception:
+        pass
+    for sh in slide.shapes:
+        if _ph_name(sh) in {"title", "slide title", "标题"} and getattr(sh, "has_text_frame", False):
+            t = normalize_ws(sh.text or "")
+            if t:
+                return t
+    return ""
 
 
 def _find_title_shape(slide: Any) -> Any | None:
@@ -515,6 +590,9 @@ def _find_title_shape(slide: Any) -> Any | None:
         pass
     for sh in slide.shapes:
         if _get_ph_type(sh) in TITLE_TYPES:
+            return sh
+    for sh in slide.shapes:
+        if _ph_name(sh) in {"title", "slide title", "标题"}:
             return sh
     # Fallback: topmost text shape in the upper third with reasonable width.
     candidates = []
@@ -531,6 +609,9 @@ def _find_title_shape(slide: Any) -> Any | None:
 def _find_subtitle_shape(slide: Any) -> Any | None:
     for sh in slide.shapes:
         if _get_ph_type(sh) in SUBTITLE_TYPES:
+            return sh
+    for sh in slide.shapes:
+        if _ph_name(sh) in {"subtitle", "副标题"}:
             return sh
     return None
 
@@ -550,16 +631,19 @@ def _find_body_shapes(slide: Any, exclude: set[int] | None = None) -> list[Any]:
             continue
         if not sh.has_text_frame:
             continue
+        name = _ph_name(sh)
+        if t not in BODY_TYPES and any(k in name for k in ("footer", "date", "slide number", "page number", "logo", "accent", "rule")):
+            continue
         _, top, w, h = _shape_rect(sh)
         if h < Inches(0.3) or w < Inches(1.0):
             continue
-        if t in BODY_TYPES:
+        if t in BODY_TYPES or _is_named_body(sh):
             out.append(sh)
         else:
             out.append(sh)
     # Prefer placeholders first, then largest area.
     def score(sh: Any) -> tuple[int, int]:
-        is_ph = 1 if _get_ph_type(sh) in BODY_TYPES else 0
+        is_ph = 1 if (_get_ph_type(sh) in BODY_TYPES or _is_named_body(sh)) else 0
         _, _, w, h = _shape_rect(sh)
         return (is_ph, w * h)
     return sorted(out, key=score, reverse=True)
@@ -694,6 +778,7 @@ def _populate_slide(
     notes = plan.get("notes") or ""
     figure = plan.get("figure") or None
     table_obj = plan.get("table") if isinstance(plan.get("table"), dict) else None
+    chart_obj = plan.get("chart") if isinstance(plan.get("chart"), dict) else None
     table_rows: list[list[str]] = []
     if table_obj:
         for row in (table_obj.get("rows") or [])[:12]:
@@ -715,6 +800,7 @@ def _populate_slide(
             title_size = _write_title(title_shape, title_text, style, force_name=not template_used)
         else:
             title_box = _add_textbox(slide, (Inches(0.75), Inches(1.25), slide_w - Inches(1.5), Inches(1.5)), style)
+            title_box.name = "Title"
             title_shape = title_box
             title_size = _write_title(title_box, title_text, style, force_name=True)
         info["font_sizes"]["title"] = title_size
@@ -724,6 +810,7 @@ def _populate_slide(
                 sub_size = _write_subtitle(subtitle_shape, subtitle, style, force_name=not template_used)
             else:
                 sub_box = _add_textbox(slide, (Inches(0.8), Inches(max(2.9, (title_shape.top + title_shape.height + Inches(0.2)) / 914400.0)), slide_w - Inches(1.6), Inches(0.8)), style)
+                sub_box.name = "Subtitle"
                 sub_size = _write_subtitle(sub_box, subtitle, style, force_name=True)
             info["font_sizes"]["subtitle"] = sub_size
         # If the title layout has body placeholders, remove unused ones to avoid clutter.
@@ -751,6 +838,7 @@ def _populate_slide(
         title_size = _write_title(title_shape, title_text, style, force_name=not template_used)
     else:
         title_box = _add_textbox(slide, (Inches(0.65), Inches(0.42), slide_w - Inches(1.3), Inches(0.9)), style)
+        title_box.name = "Title"
         title_shape = title_box
         title_size = _write_title(title_box, title_text, style, force_name=True)
     info["font_sizes"]["title"] = title_size
@@ -791,8 +879,8 @@ def _populate_slide(
             _set_rect(body_shape, _rect_within(text_rect, slide_w, slide_h))
         else:
             body_shape = _add_textbox(slide, text_rect, style)
-    elif table_obj:
-        # Real source table on the right, claim/bullets on the left.
+    elif table_obj or chart_obj:
+        # Real source table/chart on the right, claim/bullets on the left.
         for ph in pic_placeholders:
             _remove_shape(ph)
         text_w = int(content[2] * 0.47)
@@ -864,7 +952,27 @@ def _populate_slide(
     else:
         info["figure_inserted"] = False
 
-    if table_obj and table_rect and not figure:
+    if chart_obj and table_rect and not figure:
+        cshape = _add_chart(slide, _rect_within(table_rect, slide_w, slide_h), chart_obj, style)
+        if cshape is None:
+            info["warnings"].append("chart_insert_failed")
+            info["chart_inserted"] = False
+        else:
+            info["chart_inserted"] = True
+            cap_top = min(int(cshape.top + cshape.height + Inches(0.05)), slide_h - Inches(0.95))
+            cap_h = max(Inches(0.28), min(Inches(0.72), slide_h - Inches(0.66) - cap_top))
+            cap_box = _add_textbox(slide, _rect_within((table_rect[0], cap_top, table_rect[2], cap_h), slide_w, slide_h), style)
+            cap_parts = [normalize_ws(chart_obj.get("caption") or "Source chart")]
+            loc = normalize_ws(chart_obj.get("locator") or "")
+            if loc and loc.lower() not in cap_parts[0].lower():
+                cap_parts.append(f"[{loc}]")
+            if chart_obj.get("truncated"):
+                cap_parts.append("excerpt: first 12 categories")
+            _write_content(cap_box, "", [" ".join(cap_parts)], style, force_name=True, base_size=8.5, min_size=7.0)
+    else:
+        info["chart_inserted"] = False
+
+    if table_obj and table_rect and not figure and not chart_obj:
         # Smaller font when the table has more rows; still a native editable table.
         tfont = max(7.5, min(11.0, 11.0 - 0.45 * max(0, len(table_rows) - 6)))
         tshape = _add_table(slide, _rect_within(table_rect, slide_w, slide_h), table_rows, style, font_size=tfont)
@@ -1549,10 +1657,19 @@ def build_edit(spec: dict[str, Any], plan: dict[str, Any], source_index: dict[st
     ops = plan.get("ops") or []
     spec = dict(spec)
     spec["_work_dir"] = str(work_dir)
-    op_results = apply_edit_ops(prs, ops, style, spec, template_used=True, used_layouts=used_layouts)
-    if not ops:
-        warnings.append("edit_ops_empty_deck_left_unchanged")
-    prs.save(str(out_path))
+    try:
+        op_results = apply_edit_ops(prs, ops, style, spec, template_used=True, used_layouts=used_layouts)
+        if not ops:
+            warnings.append("edit_ops_empty_deck_left_unchanged")
+        prs.save(str(out_path))
+    except Exception as exc:
+        # A mid-edit exception must not leave a half-edited deck as the deliverable.
+        try:
+            shutil.copyfile(starting, out_path)
+        except Exception:
+            pass
+        warnings.append(f"edit_aborted_restored_starting_deck:{exc}")
+        op_results = [{"index": 0, "op": "build_edit", "status": "failed", "detail": str(exc)}]
     after_hashes = package_hashes(out_path)
     after_snapshot = snapshot_deck(out_path)
     template_diff = diff_hashes(before_hashes, after_hashes)

@@ -50,6 +50,15 @@ def validate(workorder: dict[str, Any], source_index: dict[str, Any], spec: dict
                 schema_issues.append({"type": "figure_path_missing", "slide": i, "path": p, "severity": "error"})
             elif roots and not is_path_within_roots(str(p), roots):
                 schema_issues.append({"type": "figure_path_outside_allowed_roots", "slide": i, "path": p, "severity": "error"})
+        chart = s.get("chart")
+        if isinstance(chart, dict):
+            if not isinstance(chart.get("categories"), list) or not chart.get("categories"):
+                schema_issues.append({"type": "chart_categories_missing", "slide": i, "severity": "error"})
+            if not isinstance(chart.get("series"), list) or not chart.get("series"):
+                schema_issues.append({"type": "chart_series_missing", "slide": i, "severity": "error"})
+            for si, series in enumerate(chart.get("series") or [], start=1):
+                if not isinstance(series, dict) or not isinstance(series.get("values"), list):
+                    schema_issues.append({"type": "chart_series_invalid", "slide": i, "series": si, "severity": "error"})
     # Explicit edit-mode semantic rewrites are validated with the same contract.
     edited = workorder.get("edited_claims") or []
     if isinstance(edited, list) and edited:
